@@ -11,8 +11,8 @@ rife_default = "rife-ncnn-vulkan"
 ffmpeg = ["ffmpeg", "-y"]
 fac = 2
 
-cpu_cores = os.process_cpu_count()
-gpu_cores = min(4, cpu_cores/4)
+cpu_cores = int(min(8, os.process_cpu_count())) # rife is SIGABRTing sometimes if we overrun it
+gpu_cores = int(min(4, cpu_cores/4))
 j_default = f"{cpu_cores}:{gpu_cores}:{cpu_cores}"
 t_default = os.getenv("TMPDIR")
 if not t_default:
