@@ -25,6 +25,7 @@ parser.add_argument("-o", "--output", type=str, metavar="OFILE", help=f"Output f
 parser.add_argument("-t", "--temp-dir", type=str, help=f"Temporary frame data location, should be large enough to store PNG versions of input and output frames for SLICESECS; default: auto-guessed, like {t_default}", default=t_default)
 parser.add_argument("-T", "--staging-dir", type=str, help=f"Folder to store partly recoded chunks; should have enough space to contain as much data as the result file; default: choose something alongside OFILE")
 parser.add_argument("--keep-staging", action=argparse.BooleanOptionalAction, default=False, help=f"Choose to not erase intermediate compressed chunks (default: erase them)")
+parser.add_argument("-r", "--resume", action=argparse.BooleanOptionalAction, default=False, help=f"Skip tool calls if the output file already exists. DANGEROUS! Changed parameters might be overlooked!")
 parser.add_argument("-j", "--thread-opt", default=j_default, help=f"Thread count hint for {rife_default}, default: auto-selected, currently {j_default}")
 parser.add_argument("-S", "--slice-len", type=int, default=60, metavar='SLICESECS', help=f"Slice length in seconds, default: 60")
 parser.add_argument("-b", "--begin", type=int, default=0, metavar='STARTSEC', help=f"Position where to begin the processing")
@@ -92,22 +93,31 @@ if not aux_source and (has_audio or has_subs):
     if has_subs:
         cmd.extend(["-c:s", "copy", "-map", "0:s"])
     aux_source = os.path.join(args.staging_dir, "xtracks.mkv")
-    cmd.append(aux_source)
-    subprocess.run(cmd, check=True)
+    if args.resume and os.path.exists(aux_source):
+        print(f"{aux_source} found and --resume is set, skipping...")
+    else:
+        cmd.append(aux_source)
+        subprocess.run(cmd, check=True)
 
 chunk_list_path = os.path.join(args.staging_dir, "list.txt")
 chunklist = open(chunk_list_path, "wt")
 
 while pos < videoEnd:
+    pos_end = pos + args.slice_len
     idir = os.path.join(args.temp_dir, f"iframes_{pos}")
     odir = os.path.join(args.temp_dir, f"oframes_{pos}")
+    cname = f"chunk_{pos}.mkv"
+    chunk = os.path.join(args.staging_dir, cname)
+    print(f"file '{cname}'", file=chunklist)
+
+    if args.resume and os.path.exists(chunk):
+        print(f"{chunk} found and --resume is set, skipping conversion...")
+        pos = pos_end
+        continue
 
     for x in idir, odir:
         os.makedirs(x, exist_ok=True)
 
-    cname = f"chunk_{pos}.mkv"
-    print(f"file '{cname}'", file=chunklist)
-    pos_end = pos + args.slice_len
     subprocess.run(ffmpeg + ["-i", args.input,
                     "-ss", str(datetime.timedelta(seconds=pos)),
                     "-to", str(datetime.timedelta(seconds=pos_end)), "-vsync", "0", f"{idir}/frame_%06d.png"],
@@ -116,7 +126,7 @@ while pos < videoEnd:
     subprocess.run(ffmpeg + ["-framerate", str(float(fac) * fps_orig,),
                     "-i", f"{odir}/%08d.png",
                     "-crf", "20", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                    os.path.join(args.staging_dir, cname)], check=True)
+                    chunk], check=True)
     for x in idir, odir:
         shutil.rmtree(x)
     pos = pos_end
