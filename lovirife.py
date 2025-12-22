@@ -8,6 +8,7 @@ import json
 import shutil
 
 rife_default = "rife-ncnn-vulkan"
+ffmpeg = ["ffmpeg", "-y"]
 fac = 2
 
 cpu_cores = os.process_cpu_count()
@@ -49,18 +50,7 @@ probed = json.loads(probeResult.stdout)
 os.makedirs(args.staging_dir, exist_ok=True)
 os.makedirs(args.temp_dir, exist_ok=True)
 
-if args.end:
-    videoEnd = float(args.end)
-else:
-    videoEnd = float(probed['format']['duration'])
-
-if args.begin:
-    pos = float(args.begin)
-else:
-    pos = 0.0
-
-# to pick audio and subtitle streams from the origin input later
-
+print("Inspecting input streams...")
 has_audio=False
 has_subs=False
 fps_orig = 0.0
@@ -78,6 +68,32 @@ for l in probed['streams']:
             else:
                 fps_orig = float(fps_orig)
 
+aux_source = ""
+
+if args.end:
+    videoEnd = float(args.end)
+else:
+    videoEnd = float(probed['format']['duration'])
+    aux_source = args.input
+
+if args.begin:
+    pos = float(args.begin)
+else:
+    pos = 0.0
+    aux_source = args.input
+
+if not aux_source and (has_audio or has_subs):
+    print(f"Pre-extracting audio and/or subtitles for the specified region")
+    cmd = ffmpeg + ["-i", args.input,
+           "-ss", str(datetime.timedelta(seconds=pos)),
+           "-to", str(datetime.timedelta(seconds=videoEnd)), "-vsync", "0"]
+    if has_audio:
+        cmd.extend(["-c:a", "copy", "-map", "0:a"])
+    if has_subs:
+        cmd.extend(["-c:s", "copy", "-map", "0:s"])
+    aux_source = os.path.join(args.staging_dir, "xtracks.mkv")
+    cmd.append(aux_source)
+    subprocess.run(cmd, check=True)
 
 chunk_list_path = os.path.join(args.staging_dir, "list.txt")
 chunklist = open(chunk_list_path, "wt")
@@ -90,14 +106,14 @@ while pos < videoEnd:
         os.makedirs(x, exist_ok=True)
 
     cname = f"chunk_{pos}.mkv"
-    print(cname, file=chunklist)
+    print(f"file '{cname}'", file=chunklist)
     pos_end = pos + args.slice_len
-    subprocess.run(["ffmpeg", "-i", args.input,
+    subprocess.run(ffmpeg + ["-i", args.input,
                     "-ss", str(datetime.timedelta(seconds=pos)),
                     "-to", str(datetime.timedelta(seconds=pos_end)), "-vsync", "0", f"{idir}/frame_%06d.png"],
                    check=True)
     subprocess.run([rife_default, "-i", idir, "-o", odir, "-m", args.rife_model, "-j", args.thread_opt], check=True)
-    subprocess.run(["ffmpeg", "-framerate", str(float(fac) * fps_orig,),
+    subprocess.run(ffmpeg + ["-framerate", str(float(fac) * fps_orig,),
                     "-i", f"{odir}/%08d.png",
                     "-crf", "20", "-c:v", "libx264", "-pix_fmt", "yuv420p",
                     os.path.join(args.staging_dir, cname)], check=True)
@@ -105,12 +121,16 @@ while pos < videoEnd:
         shutil.rmtree(x)
     pos = pos_end
 
-
 chunklist.flush()
 chunklist.close()
 
-
-
-# time ~/Downloads/rife-ncnn-vulkan-20221029-ubuntu/rife-ncnn-vulkan -i input_frames -o output_frames -m rife-v4.6 -j `nproc`:4:`nproc`
-
-# ffmpeg -framerate 48 -i output_frames/%08d.png -i audio.mkv -c:a copy -crf 20 -c:v libx264 -pix_fmt yuv420p output2.mkv
+cmd = ffmpeg + ["-f", "concat", "-safe", "0", "-i", chunk_list_path]
+if has_audio or has_subs:
+    cmd.extend(["-i", aux_source])
+cmd.extend(["-c", "copy", "-map", "0:v"])
+if has_audio:
+    cmd.extend(["-map", "1:a"])
+if has_subs:
+    cmd.extend(["-map", "1:s"])
+cmd.append(args.output)
+subprocess.run(cmd, check=True)
