@@ -66,8 +66,10 @@ for l in probed['streams']:
             if "/" in fps_orig:
                 num, den = fps_orig.strip().split("/")
                 fps_orig = float(num) / float(den)
+                fps_high = f"{float(num)*fac} / {float(den)}"
             else:
                 fps_orig = float(fps_orig)
+                fps_high = fps_orig * fac
 
 aux_source = ""
 
@@ -123,7 +125,7 @@ while pos < videoEnd:
                     "-to", str(datetime.timedelta(seconds=pos_end)), "-vsync", "0", f"{idir}/frame_%06d.png"],
                    check=True)
     subprocess.run([rife_default, "-i", idir, "-o", odir, "-m", args.rife_model, "-j", args.thread_opt], check=True)
-    subprocess.run(ffmpeg + ["-framerate", str(float(fac) * fps_orig,),
+    subprocess.run(ffmpeg + ["-framerate", str(fps_high),
                     "-i", f"{odir}/%08d.png",
                     "-crf", "20", "-c:v", "libx264", "-pix_fmt", "yuv420p",
                     chunk], check=True)
