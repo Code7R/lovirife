@@ -7,18 +7,21 @@ import shlex
 import subprocess
 import json
 import shutil
+from os.path import exists as ope
+from os.path import join as opj
 
 rife_default = "rife-ncnn-vulkan"
 ffmpeg = ["ffmpeg", "-y"]
 fac = 2
 
-cpu_cores = int(min(8, os.process_cpu_count())) # rife is SIGABRTing sometimes if we overrun it
-gpu_cores = int(min(4, cpu_cores/4))
-j_default = f"{cpu_cores}:{gpu_cores}:{cpu_cores}"
+#cpu_cores = int(min(8, os.process_cpu_count())) # rife is SIGABRTing sometimes if we overrun it
+#gpu_cores = int(min(4, cpu_cores/4))
+#j_default = f"{cpu_cores}:{gpu_cores}:{cpu_cores}"
+j_default = "6:4:12"
 t_default = os.getenv("TMPDIR")
 if not t_default:
     t_default = "/tmp"
-t_default = os.path.join(t_default, ".lvr." + os.getrandom(4).hex())
+t_default = opj(t_default, ".lvr." + os.getrandom(4).hex())
 
 parser = argparse.ArgumentParser(description=f'Slicing video frame interpolation with FFmpeg and {rife_default}.')
 parser.add_argument("-i", "--input", type=str, help=f"Input file", required=True)
@@ -26,7 +29,7 @@ parser.add_argument("-o", "--output", type=str, metavar="OFILE", help=f"Output f
 parser.add_argument("-t", "--temp-dir", type=str, help=f"Temporary frame data location, should be large enough to store PNG versions of input and output frames for SLICESECS; default: auto-guessed, like {t_default}", default=t_default)
 parser.add_argument("-T", "--staging-dir", type=str, help=f"Folder to store partly recoded chunks; should have enough space to contain as much data as the result file; default: choose something alongside OFILE")
 parser.add_argument("--keep-staging", action=argparse.BooleanOptionalAction, default=False, help=f"Choose to not erase intermediate compressed chunks (default: erase them)")
-parser.add_argument("-r", "--resume", action=argparse.BooleanOptionalAction, default=False, help=f"Skip tool calls if the output file already exists. DANGEROUS! Changed parameters might be overlooked!")
+parser.add_argument("-r", "--resume", action=argparse.BooleanOptionalAction, default=False, help=f"Skip some expensive tool calls if the output file already exists. DANGEROUS! Changed parameters might be overlooked!")
 parser.add_argument("-j", "--thread-opt", default=j_default, help=f"Thread count hint for {rife_default}, default: auto-selected, currently {j_default}")
 parser.add_argument("-S", "--slice-len", type=int, default=60, metavar='SLICESECS', help=f"Slice length in seconds, default: 60")
 parser.add_argument("-b", "--begin", type=int, default=0, metavar='STARTSEC', help=f"Position where to begin the processing")
@@ -35,6 +38,15 @@ parser.add_argument("-m", "--rife-model", default="rife-v4.6", metavar='MODEL', 
 parser.add_argument("-d", "--debug", action=argparse.BooleanOptionalAction, default=False, help=f"Display additional information for debugging")
 args = parser.parse_args()
 
+if not args.output:
+    oname_stem, oname_ext = os.path.splitext(os.path.basename(args.input))
+    args.output = opj(os.path.dirname(args.input), f"{oname_stem}.INTERPOLATED{oname_ext}")
+
+if not args.staging_dir:
+    args.staging_dir = args.output + ".chunks"
+
+args.staging_dir = os.path.normpath(args.staging_dir)
+
 
 def dbg_run(cmd):
     if args.debug:
@@ -42,14 +54,16 @@ def dbg_run(cmd):
     subprocess.run(cmd, check=True)
 
 
-if not args.output:
-    oname_stem, oname_ext = os.path.splitext(os.path.basename(args.input))
-    args.output = os.path.join(os.path.dirname(args.input), f"{oname_stem}.INTERPOLATED{oname_ext}")
+def in_sdir(x:str):
+    return opj(args.staging_dir, x.rstrip())
 
-if not args.staging_dir:
-    args.staging_dir = args.output + ".chunks"
 
-args.staging_dir = os.path.normpath(args.staging_dir)
+def read_ichunk_list():
+    return map(lambda y: y.rstrip(), open(ichunk_list_path).readlines())
+
+
+ochunk_list_path = in_sdir("list.txt")
+ichunk_list_path = in_sdir("ichunk_list.txt")
 
 print(f"Encoding {args.input} to {args.output}; staging dir: {args.staging_dir}/, temp dir: {args.temp_dir}/")
 
@@ -94,57 +108,68 @@ else:
     pos = 0.0
     aux_source = args.input
 
+ex_cmd = ffmpeg + ["-i", args.input,
+                   "-ss", str(datetime.timedelta(seconds=pos)),
+                   "-to", str(datetime.timedelta(seconds=videoEnd)), "-vsync", "0"]
+
 if not aux_source and (has_audio or has_subs):
     print(f"Pre-extracting audio and/or subtitles for the specified region")
-    cmd = ffmpeg + ["-i", args.input,
-           "-ss", str(datetime.timedelta(seconds=pos)),
-           "-to", str(datetime.timedelta(seconds=videoEnd)), "-vsync", "0"]
-    if has_audio:
-        cmd.extend(["-c:a", "copy", "-map", "0:a"])
-    if has_subs:
-        cmd.extend(["-c:s", "copy", "-map", "0:s"])
-    aux_source = os.path.join(args.staging_dir, "xtracks.mkv")
-    if args.resume and os.path.exists(aux_source):
+    aux_source = in_sdir("xtracks.mkv")
+    if args.resume and ope(aux_source):
         print(f"{aux_source} found and --resume is set, skipping...")
     else:
-        cmd.append(aux_source)
-        dbg_run(cmd)
+        cmd = list(ex_cmd)
+        if has_audio:
+            cmd += ["-c:a", "copy", "-map", "0:a"]
+        if has_subs:
+            cmd += ["-c:s", "copy", "-map", "0:s"]
+        dbg_run(cmd + [aux_source])
 
-chunk_list_path = os.path.join(args.staging_dir, "list.txt")
-chunklist = open(chunk_list_path, "wt")
+print("Cutting Video data into input chunks...")
+if args.resume and ope(ichunk_list_path) and all(map(lambda ic: ope(in_sdir(ic)), read_ichunk_list())):
+    print(f"--resume was set and all chunks were found")
+else:
+    dbg_run(ex_cmd + ["-c:v", "copy",
+                      "-segment_time", f"{args.slice_len}",
+                      "-f", "segment",
+                      "-segment_list", ichunk_list_path,
+                      "-reset_timestamps", "1",
+                      opj(args.staging_dir, f"ichunk_%03d.mkv")])
 
-while pos < videoEnd:
-    pos_end = pos + args.slice_len
-    idir = os.path.join(args.temp_dir, f"iframes_{pos}")
-    odir = os.path.join(args.temp_dir, f"oframes_{pos}")
-    cname = f"chunk_{pos}.mkv"
-    chunk = os.path.join(args.staging_dir, cname)
-    print(f"file '{cname}'", file=chunklist)
-    chunklist.flush()
+chunklist = open(ochunk_list_path, "wt")
 
-    if args.resume and os.path.exists(chunk):
-        print(f"{chunk} found and --resume is set, skipping conversion...")
-        pos = pos_end
+for icname in read_ichunk_list():
+    ocname = f"o_{icname}"
+    bname = os.path.splitext(icname)[0]
+    ifram_dir = opj(args.temp_dir, f"iframes_{bname}")
+    ofram_dir = opj(args.temp_dir, f"oframes_{bname}")
+    # put into staging dir and add relative filenames there
+    path_i_chunk = in_sdir(icname)
+    path_o_chunk = in_sdir(ocname)
+    print(f"file '{ocname}'", file=chunklist, flush=True)
+    if args.resume and ope(path_o_chunk):
+        print(f"{path_o_chunk} found and --resume is set, skipping conversion...")
         continue
-
-    for x in idir, odir:
+    for x in ifram_dir, ofram_dir:
         os.makedirs(x, exist_ok=True)
-
-    cmd = ffmpeg + ["-i", args.input, "-ss", str(datetime.timedelta(seconds=pos)), "-to",
-                     str(datetime.timedelta(seconds=pos_end)), "-vsync", "0", f"{idir}/frame_%06d.png"]
+    print(f"Dumping frames from {icname}...")
+    cmd = ffmpeg + ["-i", path_i_chunk, f"{ifram_dir}/frame_%06d.png"]
     dbg_run(cmd)
-    cmd = [rife_default, "-i", idir, "-o", odir, "-m", args.rife_model, "-j", args.thread_opt]
+    print(f"Encoding interpolated frames for {icname}...")
+    cmd = [rife_default, "-i", ifram_dir, "-o", ofram_dir, "-m", args.rife_model,
+           "-j", args.thread_opt]
     dbg_run(cmd)
-    cmd = ffmpeg + ["-framerate", str(fps_high), "-i", f"{odir}/%08d.png", "-crf", "20", "-c:v", "libx264",
-                       "-pix_fmt", "yuv420p", chunk]
+    print(f"Reencoding {icname} result to MPEG...")
+    cmd = ffmpeg + ["-framerate", str(fps_high), "-i", f"{ofram_dir}/%08d.png", "-crf", "20", "-c:v", "libx264",
+                       "-pix_fmt", "yuv420p", path_o_chunk]
     dbg_run(cmd)
-    for x in idir, odir:
+    for x in ifram_dir, ofram_dir:
         shutil.rmtree(x)
-    pos = pos_end
 
 chunklist.close()
 
-cmd = ffmpeg + ["-f", "concat", "-safe", "0", "-i", chunk_list_path]
+print(f"Combining processed chunks to {args.output}...")
+cmd = ffmpeg + ["-f", "concat", "-safe", "0", "-i", ochunk_list_path]
 if has_audio or has_subs:
     cmd.extend(["-i", aux_source])
 cmd.extend(["-c", "copy", "-map", "0:v"])
