@@ -1,4 +1,11 @@
-#!/usr/bin/python
+#!/usr/bin/python3
+#
+# Little wrapper for ffmpeg and rife-ncnn-vulkan utility for high-fps
+# interpolation of larger videos.
+#
+# Copyright (c) 2025, Eduard Bloch
+# License: MIT
+#
 
 import argparse
 import datetime
