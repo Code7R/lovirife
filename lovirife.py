@@ -3,6 +3,7 @@
 import argparse
 import datetime
 import os
+import shlex
 import subprocess
 import json
 import shutil
@@ -31,7 +32,15 @@ parser.add_argument("-S", "--slice-len", type=int, default=60, metavar='SLICESEC
 parser.add_argument("-b", "--begin", type=int, default=0, metavar='STARTSEC', help=f"Position where to begin the processing")
 parser.add_argument("-e", "--end", type=int, default=0, metavar='ENDSEC', help=f"Position to stop processing")
 parser.add_argument("-m", "--rife-model", default="rife-v4.6", metavar='MODEL', help=f"RIFE NN model, passed directly to {rife_default}, default: rife-v4.6")
+parser.add_argument("-d", "--debug", action=argparse.BooleanOptionalAction, default=False, help=f"Display additional information for debugging")
 args = parser.parse_args()
+
+
+def dbg_run(cmd):
+    if args.debug:
+        print("D: " + shlex.join(cmd))
+    subprocess.run(cmd, check=True)
+
 
 if not args.output:
     oname_stem, oname_ext = os.path.splitext(os.path.basename(args.input))
@@ -99,7 +108,7 @@ if not aux_source and (has_audio or has_subs):
         print(f"{aux_source} found and --resume is set, skipping...")
     else:
         cmd.append(aux_source)
-        subprocess.run(cmd, check=True)
+        dbg_run(cmd)
 
 chunk_list_path = os.path.join(args.staging_dir, "list.txt")
 chunklist = open(chunk_list_path, "wt")
@@ -111,6 +120,7 @@ while pos < videoEnd:
     cname = f"chunk_{pos}.mkv"
     chunk = os.path.join(args.staging_dir, cname)
     print(f"file '{cname}'", file=chunklist)
+    chunklist.flush()
 
     if args.resume and os.path.exists(chunk):
         print(f"{chunk} found and --resume is set, skipping conversion...")
@@ -120,20 +130,18 @@ while pos < videoEnd:
     for x in idir, odir:
         os.makedirs(x, exist_ok=True)
 
-    subprocess.run(ffmpeg + ["-i", args.input,
-                    "-ss", str(datetime.timedelta(seconds=pos)),
-                    "-to", str(datetime.timedelta(seconds=pos_end)), "-vsync", "0", f"{idir}/frame_%06d.png"],
-                   check=True)
-    subprocess.run([rife_default, "-i", idir, "-o", odir, "-m", args.rife_model, "-j", args.thread_opt], check=True)
-    subprocess.run(ffmpeg + ["-framerate", str(fps_high),
-                    "-i", f"{odir}/%08d.png",
-                    "-crf", "20", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                    chunk], check=True)
+    cmd = ffmpeg + ["-i", args.input, "-ss", str(datetime.timedelta(seconds=pos)), "-to",
+                     str(datetime.timedelta(seconds=pos_end)), "-vsync", "0", f"{idir}/frame_%06d.png"]
+    dbg_run(cmd)
+    cmd = [rife_default, "-i", idir, "-o", odir, "-m", args.rife_model, "-j", args.thread_opt]
+    dbg_run(cmd)
+    cmd = ffmpeg + ["-framerate", str(fps_high), "-i", f"{odir}/%08d.png", "-crf", "20", "-c:v", "libx264",
+                       "-pix_fmt", "yuv420p", chunk]
+    dbg_run(cmd)
     for x in idir, odir:
         shutil.rmtree(x)
     pos = pos_end
 
-chunklist.flush()
 chunklist.close()
 
 cmd = ffmpeg + ["-f", "concat", "-safe", "0", "-i", chunk_list_path]
@@ -145,4 +153,4 @@ if has_audio:
 if has_subs:
     cmd.extend(["-map", "1:s"])
 cmd.append(args.output)
-subprocess.run(cmd, check=True)
+dbg_run(cmd)
