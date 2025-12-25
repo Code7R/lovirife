@@ -56,8 +56,11 @@ args.staging_dir = os.path.normpath(args.staging_dir)
 
 
 def dbg_run(cmd):
+    msg = "D: " + shlex.join(cmd)
     if args.debug:
-        print("D: " + shlex.join(cmd))
+        print(msg)
+    with open(opj(args.staging_dir, "debug.log"), "at") as fh:
+        print(msg, file=fh)
     subprocess.run(cmd, check=True)
 
 
