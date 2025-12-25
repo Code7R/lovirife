@@ -42,17 +42,21 @@ parser.add_argument("-S", "--slice-len", type=int, default=60, metavar='SLICESEC
 parser.add_argument("-b", "--begin", type=int, default=0, metavar='STARTSEC', help=f"Position where to begin the processing")
 parser.add_argument("-e", "--end", type=int, default=0, metavar='ENDSEC', help=f"Position to stop processing")
 parser.add_argument("-m", "--rife-model", default="rife-v4.6", metavar='MODEL', help=f"RIFE NN model, passed directly to {rife_default}, default: rife-v4.6")
+parser.add_argument("-a", "--abr", default="112k", type=str, metavar="BITRATE", help="Output bitrate for stereo audio streams, default: 112k")
+parser.add_argument("-A", "--sabr", default="160k", type=str, metavar="BITRATE", help="Output bitrate for surround audio streams, default: 160k")
 parser.add_argument("-d", "--debug", action=argparse.BooleanOptionalAction, default=False, help=f"Display additional information for debugging")
 args = parser.parse_args()
 
+oname_stem, oname_ext = os.path.splitext(os.path.basename(args.input))
 if not args.output:
-    oname_stem, oname_ext = os.path.splitext(os.path.basename(args.input))
     args.output = opj(os.path.dirname(args.input), f"{oname_stem}.INTERPOLATED{oname_ext}")
-
 if not args.staging_dir:
-    args.staging_dir = args.output + ".chunks"
+    args.staging_dir = opj(os.path.dirname(args.input), f"{oname_stem}.chunks")
 
 args.staging_dir = os.path.normpath(args.staging_dir)
+
+os.makedirs(args.staging_dir, exist_ok=True)
+os.makedirs(args.temp_dir, exist_ok=True)
 
 
 def dbg_run(cmd):
@@ -79,20 +83,21 @@ print(f"Encoding {args.input} to {args.output}; staging dir: {args.staging_dir}/
 
 probeCmd = ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", "-print_format", "json", args.input]
 probeResult = subprocess.run(probeCmd, stdout=subprocess.PIPE, text=True)
+with open(opj(args.staging_dir, "ffprobe.json"), "wt") as fh:
+    print(probeResult.stdout, file=fh)
 probed = json.loads(probeResult.stdout)
 
-os.makedirs(args.staging_dir, exist_ok=True)
-os.makedirs(args.temp_dir, exist_ok=True)
-
 print("Inspecting input streams...")
-has_audio=False
-has_subs=False
-fps_orig = 0.0
+fps_orig = fps_high = 0.0
+audio_map = []
 
 for l in probed['streams']:
     ct = l.get('codec_type', '')
-    has_audio |= (ct == 'audio')
-    has_subs |= (ct == 'subtitle')
+    if ct == 'audio':
+        has_audio = True
+        if not audio_map:
+            audio_map = ["-c:a", "libopus", "-map", "0:a"]
+        audio_map += [f"-b:a:{l['index']}", str(args.abr) if l.get("channels", 2) < 3 else str(args.sabr)]
     if ct == 'video' and "r_frame_rate" in l:
         fps_orig = l["r_frame_rate"]
         if isinstance(fps_orig, str):
@@ -104,37 +109,20 @@ for l in probed['streams']:
                 fps_orig = float(fps_orig)
                 fps_high = fps_orig * fac
 
-#aux_source = ""
-
-if args.end:
-    videoEnd = float(args.end)
-    custom_segment = True
-else:
-    videoEnd = float(probed['format']['duration'])
-
+assert fps_high, "Unable to calculate interpolated FPS value"
+# base command to convert input data
+ex_cmd = ffmpeg + ["-i", args.input, "-vsync", "0"]
 if args.begin:
-    pos = float(args.begin)
+    ex_cmd += ["-ss", str(datetime.timedelta(seconds=float(args.begin)))]
+if args.end:
+    ex_cmd += ["-to", str(datetime.timedelta(seconds=float(args.end)))]
+
+print(f"Pre-extracting subs and/or metadata...")
+meta_source = in_sdir("xtracks.mkv")
+if args.resume and ope(meta_source):
+    print(f"{meta_source} found and --resume is set, skipping...")
 else:
-    pos = 0.0
-
-ex_cmd = ffmpeg + ["-i", args.input,
-                   "-ss", str(datetime.timedelta(seconds=pos)),
-                   "-to", str(datetime.timedelta(seconds=videoEnd)), "-vsync", "0"]
-
-#if (args.end or args.begin) and (has_audio or has_subs):
-#    print(f"Pre-extracting audio and/or subtitles for the specified region")
-#    aux_source = in_sdir("xtracks.mkv")
-#    if args.resume and ope(aux_source):
-#        print(f"{aux_source} found and --resume is set, skipping...")
-#    else:
-#        cmd = list(ex_cmd)
-#        if has_audio:
-#            cmd += ["-c:a", "copy", "-map", "0:a"]
-#        if has_subs:
-#            cmd += ["-c:s", "copy", "-map", "0:s"]
-#        dbg_run(cmd + [aux_source])
-#else:
-#    aux_source = args.input
+    dbg_run(ex_cmd + ["-map", "0:s?", "-map_chapters", "0", "-map_metadata", "0", "-c:s", "copy", meta_source])
 
 print("Cutting Video data into input chunks...")
 if args.resume and ope(ichunk_list_path) and all(map(lambda ic: ope(in_sdir(ic)), read_ichunk_list())):
@@ -150,7 +138,6 @@ else:
 
                       "-map", "0:v",
                       "-map", "0:a",
-#                      "-map", "0:s",
                       opj(args.staging_dir, f"ichunk_%03d.mkv")])
 
 chunklist = open(ochunk_list_path, "wt")
@@ -192,18 +179,15 @@ for icname in read_ichunk_list():
 
 chunklist.close()
 
-print(f"Combining processed chunks to {args.output}...")
-cmd = ffmpeg + ["-f", "concat", "-safe", "0", "-i", ochunk_list_path]
-#if has_audio or has_subs:
-#    cmd.extend(["-i", aux_source])
-cmd.extend(["-c:v", "copy", "-map", "0:v"])
-if has_audio:
-    cmd.extend(["-c:a", "libopus", "-map", "0:a",
-                #"-b:a", "112k",
-                #"-vbr", "on",
-                "-compression_level", "8"
-                ])
-#if has_subs:
-#    cmd.extend(["-map", "1:s"])
-cmd.append(args.output)
-dbg_run(cmd)
+if args.resume and ope(args.output):
+    print(f"{args.output} exists and --resume set, skipping...")
+else:
+    print(f"Combining processed chunks to {args.output}...")
+    cmd = ffmpeg + ["-f", "concat", "-safe", "0", "-i", ochunk_list_path, "-i", meta_source,
+                    "-c:v", "copy",
+                    "-c:s", "copy",
+                    "-map", "0:v",
+                    "-map", "1:s?",
+                    "-map_chapters", "1",
+                    "-map_metadata", "1"] + audio_map
+    dbg_run(cmd + [args.output])
