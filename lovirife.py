@@ -105,21 +105,20 @@ aux_source = ""
 
 if args.end:
     videoEnd = float(args.end)
+    custom_segment = True
 else:
     videoEnd = float(probed['format']['duration'])
-    aux_source = args.input
 
 if args.begin:
     pos = float(args.begin)
 else:
     pos = 0.0
-    aux_source = args.input
 
 ex_cmd = ffmpeg + ["-i", args.input,
                    "-ss", str(datetime.timedelta(seconds=pos)),
                    "-to", str(datetime.timedelta(seconds=videoEnd)), "-vsync", "0"]
 
-if not aux_source and (has_audio or has_subs):
+if (args.end or args.begin) and (has_audio or has_subs):
     print(f"Pre-extracting audio and/or subtitles for the specified region")
     aux_source = in_sdir("xtracks.mkv")
     if args.resume and ope(aux_source):
@@ -131,6 +130,8 @@ if not aux_source and (has_audio or has_subs):
         if has_subs:
             cmd += ["-c:s", "copy", "-map", "0:s"]
         dbg_run(cmd + [aux_source])
+else:
+    aux_source = args.input
 
 print("Cutting Video data into input chunks...")
 if args.resume and ope(ichunk_list_path) and all(map(lambda ic: ope(in_sdir(ic)), read_ichunk_list())):
