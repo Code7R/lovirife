@@ -104,7 +104,7 @@ for l in probed['streams']:
                 fps_orig = float(fps_orig)
                 fps_high = fps_orig * fac
 
-aux_source = ""
+#aux_source = ""
 
 if args.end:
     videoEnd = float(args.end)
@@ -121,30 +121,36 @@ ex_cmd = ffmpeg + ["-i", args.input,
                    "-ss", str(datetime.timedelta(seconds=pos)),
                    "-to", str(datetime.timedelta(seconds=videoEnd)), "-vsync", "0"]
 
-if (args.end or args.begin) and (has_audio or has_subs):
-    print(f"Pre-extracting audio and/or subtitles for the specified region")
-    aux_source = in_sdir("xtracks.mkv")
-    if args.resume and ope(aux_source):
-        print(f"{aux_source} found and --resume is set, skipping...")
-    else:
-        cmd = list(ex_cmd)
-        if has_audio:
-            cmd += ["-c:a", "copy", "-map", "0:a"]
-        if has_subs:
-            cmd += ["-c:s", "copy", "-map", "0:s"]
-        dbg_run(cmd + [aux_source])
-else:
-    aux_source = args.input
+#if (args.end or args.begin) and (has_audio or has_subs):
+#    print(f"Pre-extracting audio and/or subtitles for the specified region")
+#    aux_source = in_sdir("xtracks.mkv")
+#    if args.resume and ope(aux_source):
+#        print(f"{aux_source} found and --resume is set, skipping...")
+#    else:
+#        cmd = list(ex_cmd)
+#        if has_audio:
+#            cmd += ["-c:a", "copy", "-map", "0:a"]
+#        if has_subs:
+#            cmd += ["-c:s", "copy", "-map", "0:s"]
+#        dbg_run(cmd + [aux_source])
+#else:
+#    aux_source = args.input
 
 print("Cutting Video data into input chunks...")
 if args.resume and ope(ichunk_list_path) and all(map(lambda ic: ope(in_sdir(ic)), read_ichunk_list())):
     print(f"--resume was set and all chunks were found")
 else:
     dbg_run(ex_cmd + ["-c:v", "copy",
+                      "-acodec", "pcm_f32le",
+
                       "-segment_time", f"{args.slice_len}",
                       "-f", "segment",
                       "-segment_list", ichunk_list_path,
                       "-reset_timestamps", "1",
+
+                      "-map", "0:v",
+                      "-map", "0:a",
+#                      "-map", "0:s",
                       opj(args.staging_dir, f"ichunk_%03d.mkv")])
 
 chunklist = open(ochunk_list_path, "wt")
@@ -171,8 +177,15 @@ for icname in read_ichunk_list():
            "-j", args.thread_opt]
     dbg_run(cmd)
     print(f"Reencoding {icname} result to MPEG...")
-    cmd = ffmpeg + ["-framerate", str(fps_high), "-i", f"{ofram_dir}/%08d.png", "-crf", "20", "-c:v", "libx264",
-                       "-pix_fmt", "yuv420p", path_o_chunk]
+    cmd = ffmpeg + ["-framerate", str(fps_high),
+                    "-i", f"{ofram_dir}/%08d.png",
+                    "-i", path_i_chunk,
+                    "-map", "0:v",
+                    "-map", "1:a",
+                    "-c:a", "copy",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-crf", "20",
+                    path_o_chunk]
     dbg_run(cmd)
     for x in ifram_dir, ofram_dir:
         shutil.rmtree(x)
@@ -181,12 +194,16 @@ chunklist.close()
 
 print(f"Combining processed chunks to {args.output}...")
 cmd = ffmpeg + ["-f", "concat", "-safe", "0", "-i", ochunk_list_path]
-if has_audio or has_subs:
-    cmd.extend(["-i", aux_source])
-cmd.extend(["-c", "copy", "-map", "0:v"])
+#if has_audio or has_subs:
+#    cmd.extend(["-i", aux_source])
+cmd.extend(["-c:v", "copy", "-map", "0:v"])
 if has_audio:
-    cmd.extend(["-map", "1:a"])
-if has_subs:
-    cmd.extend(["-map", "1:s"])
+    cmd.extend(["-c:a", "libopus", "-map", "0:a",
+                #"-b:a", "112k",
+                #"-vbr", "on",
+                "-compression_level", "8"
+                ])
+#if has_subs:
+#    cmd.extend(["-map", "1:s"])
 cmd.append(args.output)
 dbg_run(cmd)
