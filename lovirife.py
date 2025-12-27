@@ -20,6 +20,7 @@ from os.path import join as opj
 rife_default = "rife-ncnn-vulkan"
 ffmpeg = ["ffmpeg", "-y"]
 fac = 2
+launcher = []
 
 #cpu_cores = int(min(8, os.process_cpu_count())) # rife is SIGABRTing sometimes if we overrun it
 #gpu_cores = int(min(4, cpu_cores/4))
@@ -30,21 +31,22 @@ if not t_default:
     t_default = "/tmp"
 t_default = opj(t_default, ".lvr." + os.getrandom(4).hex())
 
-parser = argparse.ArgumentParser(description=f'Slicing video frame interpolation with FFmpeg and {rife_default}.')
-parser.add_argument("-i", "--input", type=str, help=f"Input file", required=True)
-parser.add_argument("-o", "--output", type=str, metavar="OFILE", help=f"Output file; default: auto-select, alongside of input with custom suffix; or if a folder specified: store the result therein")
-parser.add_argument("-t", "--temp-dir", type=str, help=f"Temporary frame data location, should be large enough to store PNG versions of input and output frames for SLICESECS; default: auto-guessed, like {t_default}", default=t_default)
-parser.add_argument("-T", "--staging-dir", type=str, help=f"Folder to store partly recoded chunks; should have enough space to contain as much data as the result file; default: choose something alongside OFILE")
-parser.add_argument("--keep-staging", action=argparse.BooleanOptionalAction, default=False, help=f"Choose to not erase intermediate compressed chunks (default: erase them)")
+parser = argparse.ArgumentParser(description=f'Slicing video frame interpolation with FFmpeg and {rife_default}.', formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+parser.add_argument("-i", "--input", type=str, help=f"Input file", metavar="PATH", required=True)
+parser.add_argument("-o", "--output", type=str, metavar="PATH", help=f"Output file; if none: auto-select somewhere alongside of input with a modified filename")
+parser.add_argument("-t", "--temp-dir", type=str, metavar="PATH", help=f"Temporary frame data location, should be large enough to store PNG versions of input and output frames for SLICESECS; if not set: auto-guess", default=t_default)
+parser.add_argument("-T", "--staging-dir", type=str, metavar="PATH", help=f"Folder to store partly recoded chunks; should have enough space to contain as much data as the result file; if not set: choose something alongside OFILE")
+#parser.add_argument("--keep-staging", action=argparse.BooleanOptionalAction, default=False, help=f"Choose to not erase intermediate compressed chunks")
 parser.add_argument("-r", "--resume", action=argparse.BooleanOptionalAction, default=False, help=f"Skip some expensive tool calls if the output file already exists. DANGEROUS! Changed parameters might be overlooked!")
-parser.add_argument("-j", "--thread-opt", default=j_default, help=f"Thread count hint for {rife_default}, default: auto-selected, currently {j_default}")
-parser.add_argument("-S", "--slice-len", type=int, default=60, metavar='SLICESECS', help=f"Slice length in seconds, default: 60")
+parser.add_argument("-j", "--thread-opt", default=j_default, help=f"Thread count hint for {rife_default}")
+parser.add_argument("-S", "--slice-len", type=int, default=60, metavar='SECS', help=f"Slice length in seconds")
 parser.add_argument("-b", "--begin", type=int, default=0, metavar='STARTSEC', help=f"Position where to begin the processing")
 parser.add_argument("-e", "--end", type=int, default=0, metavar='ENDSEC', help=f"Position to stop processing")
-parser.add_argument("-m", "--rife-model", default="rife-v4.6", metavar='MODEL', help=f"RIFE NN model, passed directly to {rife_default}, default: rife-v4.6")
-parser.add_argument("-a", "--abr", default="112k", type=str, metavar="BITRATE", help="Output bitrate for stereo audio streams, default: 112k")
-parser.add_argument("-A", "--sabr", default="160k", type=str, metavar="BITRATE", help="Output bitrate for surround audio streams, default: 160k")
+parser.add_argument("-m", "--rife-model", default="rife-v4.6", metavar='NN', help=f"RIFE NN model, passed directly to {rife_default}")
+parser.add_argument("-a", "--abr", default="112k", type=str, metavar="BITRATE", help="Output bitrate for stereo audio streams")
+parser.add_argument("-A", "--sabr", default="160k", type=str, metavar="BITRATE", help="Output bitrate for surround audio streams")
 parser.add_argument("-d", "--debug", action=argparse.BooleanOptionalAction, default=False, help=f"Display additional information for debugging")
+parser.add_argument("-l", "--launch-cmd", type=str, default="nice -n18", help=f"Launcher command which wraps the calls while modifying their system behavior, like reducing process priority")
 args = parser.parse_args()
 
 oname_stem, oname_ext = os.path.splitext(os.path.basename(args.input))
@@ -54,6 +56,9 @@ if not args.staging_dir:
     args.staging_dir = opj(os.path.dirname(args.input), f"{oname_stem}.chunks")
 
 args.staging_dir = os.path.normpath(args.staging_dir)
+
+if args.launch_cmd:
+    launcher = shlex.split(args.launch_cmd)
 
 os.makedirs(args.staging_dir, exist_ok=True)
 os.makedirs(args.temp_dir, exist_ok=True)
@@ -111,7 +116,7 @@ for l in probed['streams']:
 
 assert fps_high, "Unable to calculate interpolated FPS value"
 # base command to convert input data
-ex_cmd = ffmpeg + ["-i", args.input, "-vsync", "0"]
+ex_cmd = launcher + ffmpeg + ["-i", args.input, "-vsync", "0"]
 if args.begin:
     ex_cmd += ["-ss", str(datetime.timedelta(seconds=float(args.begin)))]
 if args.end:
@@ -157,12 +162,10 @@ for icname in read_ichunk_list():
     for x in ifram_dir, ofram_dir:
         os.makedirs(x, exist_ok=True)
     print(f"Dumping frames from {icname}...")
-    cmd = ffmpeg + ["-i", path_i_chunk, f"{ifram_dir}/frame_%06d.png"]
-    dbg_run(cmd)
+    dbg_run(launcher + ffmpeg + ["-i", path_i_chunk, f"{ifram_dir}/frame_%06d.png"])
     print(f"Encoding interpolated frames for {icname}...")
-    cmd = [rife_default, "-i", ifram_dir, "-o", ofram_dir, "-m", args.rife_model,
-           "-j", args.thread_opt]
-    dbg_run(cmd)
+    dbg_run(launcher + [rife_default, "-i", ifram_dir, "-o", ofram_dir, "-m", args.rife_model,
+                        "-j", args.thread_opt])
     print(f"Reencoding {icname} result to MPEG...")
     cmd = ffmpeg + ["-framerate", str(fps_high),
                     "-i", f"{ofram_dir}/%08d.png",
@@ -173,7 +176,7 @@ for icname in read_ichunk_list():
                     "-c:v", "libx264", "-pix_fmt", "yuv420p",
                     "-crf", "20",
                     path_o_chunk]
-    dbg_run(cmd)
+    dbg_run(launcher + cmd)
     for x in ifram_dir, ofram_dir:
         shutil.rmtree(x)
 
@@ -190,4 +193,4 @@ else:
                     "-map", "1:s?",
                     "-map_chapters", "1",
                     "-map_metadata", "1"] + audio_map
-    dbg_run(cmd + [args.output])
+    dbg_run(launcher + cmd + [args.output])
