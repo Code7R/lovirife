@@ -20,6 +20,7 @@ from os.path import join as opj
 rife_default = "rife-ncnn-vulkan"
 ffmpeg = ["ffmpeg", "-y"]
 fac = 2
+red_fac = 20
 launcher = []
 
 #cpu_cores = int(min(8, os.process_cpu_count())) # rife is SIGABRTing sometimes if we overrun it
@@ -45,6 +46,7 @@ parser.add_argument("-e", "--end", type=int, default=0, metavar='ENDSEC', help=f
 parser.add_argument("-m", "--rife-model", default="rife-v4.6", metavar='NN', help=f"RIFE NN model, passed directly to {rife_default}")
 parser.add_argument("-a", "--abr", default="112k", type=str, metavar="BITRATE", help="Output bitrate for stereo audio streams")
 parser.add_argument("-A", "--sabr", default="160k", type=str, metavar="BITRATE", help="Output bitrate for surround audio streams")
+parser.add_argument("-Q", "--video-quality", default=-1, type=str, metavar="BITRATE", help="Reduction factor determining video quality or -1: auto-select based on frame size")
 parser.add_argument("-d", "--debug", action=argparse.BooleanOptionalAction, default=False, help=f"Display additional information for debugging")
 parser.add_argument("-l", "--launch-cmd", type=str, default="nice -n18", help=f"Launcher command which wraps the calls while modifying their system behavior, like reducing process priority")
 args = parser.parse_args()
@@ -113,6 +115,10 @@ for l in probed['streams']:
             else:
                 fps_orig = float(fps_orig)
                 fps_high = fps_orig * fac
+        if args.video_quality == -1 and "height" in l:
+            # not exactly real science, just give low-res videos at least a little quality boost by lowering RF, like choosing 15 for sub-720p
+            xmod = (int(l["height"])-480)/105
+            red_fac  = 15 + max(min(xmod, 5), 0)
 
 assert fps_high, "Unable to calculate interpolated FPS value"
 # base command to convert input data
@@ -174,7 +180,7 @@ for icname in read_ichunk_list():
                     "-map", "1:a",
                     "-c:a", "copy",
                     "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                    "-crf", "20",
+                    "-crf", f"{red_fac}",
                     path_o_chunk]
     dbg_run(launcher + cmd)
     for x in ifram_dir, ofram_dir:
