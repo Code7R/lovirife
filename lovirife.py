@@ -26,7 +26,7 @@ launcher = []
 #cpu_cores = int(min(8, os.process_cpu_count())) # rife is SIGABRTing sometimes if we overrun it
 #gpu_cores = int(min(4, cpu_cores/4))
 #j_default = f"{cpu_cores}:{gpu_cores}:{cpu_cores}"
-j_default = "6:4:12"
+j_default = "4:4:8"
 t_default = os.getenv("TMPDIR")
 if not t_default:
     t_default = "/tmp"
