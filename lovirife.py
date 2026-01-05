@@ -10,9 +10,11 @@
 import argparse
 import datetime
 import os
+import queue
 import shlex
 import subprocess
 import json
+import threading
 import shutil
 from os.path import exists as ope
 from os.path import join as opj
@@ -142,7 +144,8 @@ for l in probed['streams']:
             width = int(l["width"])
 
 # size of the frame in yuv_420p representation
-frame_size = width * height * 3 / 2
+assert 0 == (width * height * 3) % 2
+frame_size = int(width * height * 3 / 2)
 
 if layout_workaround:
     print("Applying workaround for Opus with alternative AC-3 channel layout (side), by upmixing to regular 5.1 layout")
@@ -151,48 +154,24 @@ if layout_workaround:
 assert fps_high, "Unable to calculate interpolated FPS value"
 # base command to convert input data
 ex_cmd = launcher + ffmpeg + ["-i", args.input, "-fps_mode", "passthrough"]
+irange = []
 if args.begin:
-    ex_cmd += ["-ss", str(datetime.timedelta(seconds=float(args.begin)))]
+    irange = ["-ss", str(datetime.timedelta(seconds=float(args.begin)))]
 if args.end:
-    ex_cmd += ["-to", str(datetime.timedelta(seconds=float(args.end)))]
-
-#print(f"Pre-extracting subs and/or metadata...")
-#meta_source = in_sdir("xtracks.mkv")
-#if args.resume and ope(meta_source):
-#    print(f"{meta_source} found and --resume is set, skipping...")
-#else:
-#    dbg_run(ex_cmd + ["-map", "0:s?", "-map_chapters", "0", "-map_metadata", "0", "-c:s", "copy", meta_source])
-
-#print("Cutting Video data into input chunks...")
-#if args.resume and ope(ichunk_list_path) and all(map(lambda ic: ope(in_sdir(ic)), read_ichunk_list())):
-#    print(f"--resume was set and all chunks were found")
-#else:
-#    dbg_run(ex_cmd + ["-c:v", "copy",
-#                      "-acodec", "pcm_f32le",
-#
-#                      "-segment_time", f"{args.slice_len}",
-#                      "-f", "segment",
-#                      "-segment_list", ichunk_list_path,
-#                      "-reset_timestamps", "1",
-#
-#                      "-map", "0:v",
-#                      "-map", "0:a",
-#                      opj(args.staging_dir, f"ichunk_%03d.mkv")])
-#
-#chunklist = open(ochunk_list_path, "wt")
-
-import asyncio
+    irange += ["-to", str(datetime.timedelta(seconds=float(args.end)))]
+ex_cmd += irange
 
 dec_cmd = [*ex_cmd, "-f", "image2pipe", "-pix_fmt", "yuv420p", "-vcodec", "rawvideo", "-",]
 dbg_log(dec_cmd)
 
-enc_cmd = [*launcher, *ffmpeg, "-framerate", str(fps_high), "-f", "rawvideo",
+enc_cmd = [*launcher, *ffmpeg,
+           "-framerate", str(fps_high),
+           "-f", "rawvideo",
            "-pixel_format", "yuv420p",
            "-s", f"{width}x{height}",
            "-i", "-",
+           *irange,
            "-i", args.input,
-           #    "-map", "1:a",
-           #    "-c:a", "copy",
            "-map_chapters", "1",
            "-map_metadata", "1",
            "-map", "0:v",
@@ -206,80 +185,47 @@ enc_cmd = [*launcher, *ffmpeg, "-framerate", str(fps_high), "-f", "rawvideo",
            args.output]
 dbg_log(enc_cmd)
 
-
-async def encode_pipeline():
-    p1 = await asyncio.create_subprocess_exec(*dec_cmd, stdout=asyncio.subprocess.PIPE)
-    p2 = await asyncio.create_subprocess_exec(*enc_cmd, stdin=asyncio.subprocess.PIPE)
-
-    async def pipe_stream():
-        iframe_buf = bytearray()
-        try:
-            while True:
-                if len(iframe_buf) < frame_size:
-                    chunk = await p1.stdout.read(10*frame_size)
-                    if not chunk:
-                        break
-                    iframe_buf.append(chunk)
-                if len(iframe_buf) >= frame_size:
-                    p2.stdin.write(iframe_buf[0:frame_size])
-                    await p2.stdin.drain()
-                    # XXX: simplify the slicing, no need to copy slices around
-                    iframe_buf = iframe_buf[frame_size:]
-        finally:
-            p2.stdin.close()
-
-    await asyncio.gather(pipe_stream(), p1.wait(), p2.wait())
+q_from = queue.Queue()
+q_to = queue.Queue()
 
 
-async def main():
-    output = await encode_pipeline()
+def decoder(cmd):
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    while True:
+        frame = p.stdout.read(frame_size)
+        q_from.put(frame)
+        if p.poll() is not None:
+            assert 0 == p.poll()
+            q_from.put(None)  # exit hint
+            break
 
-asyncio.run(main())
 
-#for icname in read_ichunk_list():
-#    ocname = f"o_{icname}"
-#    bname = os.path.splitext(icname)[0]
-#    ifram_dir = opj(args.temp_dir, f"iframes_{bname}")
-#    ofram_dir = opj(args.temp_dir, f"oframes_{bname}")
-#    # put into staging dir and add relative filenames there
-#    path_i_chunk = in_sdir(icname)
-#    path_o_chunk = in_sdir(ocname)
-#    print(f"file '{ocname}'", file=chunklist, flush=True)
-#    if args.resume and ope(path_o_chunk):
-#        print(f"{path_o_chunk} found and --resume is set, skipping conversion...")
-#        continue
-#    for x in ifram_dir, ofram_dir:
-#        os.makedirs(x, exist_ok=True)
-#    print(f"Dumping frames from {icname}...")
-#    dbg_run(launcher + ffmpeg + ["-i", path_i_chunk, f"{ifram_dir}/frame_%06d.png"])
-#    print(f"Encoding interpolated frames for {icname}...")
-#    dbg_run(launcher + [rife_default, "-i", ifram_dir, "-o", ofram_dir, "-m", args.rife_model,
-#                        "-j", args.thread_opt])
-#    print(f"Reencoding {icname} result to MPEG...")
-#    cmd = ffmpeg + ["-framerate", str(fps_high),
-#                    "-i", f"{ofram_dir}/%08d.png",
-#                    "-i", path_i_chunk,
-#                    "-map", "0:v",
-#                    "-map", "1:a",
-#                    "-c:a", "copy",
-#                    "-c:v", "libx264", "-pix_fmt", "yuv420p",
-#                    "-crf", f"{red_fac}",
-#                    path_o_chunk]
-#    dbg_run(launcher + cmd)
-#    for x in ifram_dir, ofram_dir:
-#        shutil.rmtree(x)
+def encoder(cmd):
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    while True:
+        xx = q_to.get()
+        if xx is None:
+            p.stdin.close()
+            p.wait()
+            assert 0 == p.poll()
+            break
+        p.stdin.write(xx)
 
-#chunklist.close()
 
-#if args.resume and ope(args.output):
-#    print(f"{args.output} exists and --resume set, skipping...")
-#else:
-#    print(f"Combining processed chunks to {args.output}...")
-#    cmd = ffmpeg + ["-f", "concat", "-safe", "0", "-i", ochunk_list_path, "-i", meta_source,
-#                    "-c:v", "copy",
-#                    "-c:s", "copy",
-#                    "-map", "0:v",
-#                    "-map", "1:s?",
-#                    "-map_chapters", "1",
-#                    "-map_metadata", "1"] + audio_map
-#    dbg_run(launcher + cmd + [args.output])
+t1 = threading.Thread(target=decoder, args=[dec_cmd])
+t2 = threading.Thread(target=encoder, args=[enc_cmd])
+
+t1.start()
+t2.start()
+
+while True:
+    fd = q_from.get()
+    if fd is not None:
+        ### XXX: magic happens here
+        q_to.put(fd)
+    else:
+        q_to.put(None)
+        break
+
+t1.join()
+t2.join()
