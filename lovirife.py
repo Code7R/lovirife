@@ -19,7 +19,9 @@ import shutil
 from os.path import exists as ope
 from os.path import join as opj
 
-rife_default = "rife-ncnn-vulkan"
+import PIL.Image
+from rife_ncnn_vulkan_python import Rife
+
 ffmpeg = ["ffmpeg", "-y", "-loglevel", "warning"]
 fac = 2
 red_fac = 20
@@ -28,30 +30,35 @@ launcher = []
 #cpu_cores = int(min(8, os.process_cpu_count())) # rife is SIGABRTing sometimes if we overrun it
 #gpu_cores = int(min(4, cpu_cores/4))
 #j_default = f"{cpu_cores}:{gpu_cores}:{cpu_cores}"
-j_default = "4:4:8"
-t_default = os.getenv("TMPDIR")
-if not t_default:
-    t_default = "/tmp"
-t_default = opj(t_default, ".lvr." + os.getrandom(4).hex())
+#j_default = "4:4:8"
+j_default = 4
 
-parser = argparse.ArgumentParser(description=f'Slicing video frame interpolation with FFmpeg and {rife_default}.', formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+#t_default = os.getenv("TMPDIR")
+#if not t_default:
+#    t_default = "/tmp"
+#t_default = opj(t_default, ".lvr." + os.getrandom(4).hex())
+
+parser = argparse.ArgumentParser(description=f'Slicing video frame interpolation with FFmpeg and RIFE encoding library.', formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 parser.add_argument("-i", "--input", type=str, help=f"Input file", metavar="PATH", required=True)
 parser.add_argument("-o", "--output", type=str, metavar="PATH", help=f"Output file; if none: auto-select somewhere alongside of input with a modified filename")
 parser.add_argument("-t", "--temp-dir", type=str, metavar="PATH", help=argparse.SUPPRESS, required=False)
 parser.add_argument("-T", "--staging-dir", type=str, metavar="PATH", help=f"Location to store temporary files")
 #parser.add_argument("--keep-staging", action=argparse.BooleanOptionalAction, default=False, help=f"Choose to not erase intermediate compressed chunks")
 parser.add_argument("-r", "--resume", action=argparse.BooleanOptionalAction, default=False, help=f"Skip some expensive tool calls if the output file already exists. DANGEROUS! Changed parameters might be overlooked!")
-parser.add_argument("-j", "--thread-opt", default=j_default, help=f"Thread count hint for {rife_default}")
+parser.add_argument("-j", "--thread-opt", default=j_default, help=f"Thread count hint for interpolation")
 parser.add_argument("-S", "--slice-len", type=int, default=60, metavar='SECS', help=f"Slice length in seconds")
 parser.add_argument("-b", "--begin", type=int, default=0, metavar='STARTSEC', help=f"Position where to begin the processing")
 parser.add_argument("-e", "--end", type=int, default=0, metavar='ENDSEC', help=f"Position to stop processing")
-parser.add_argument("-m", "--rife-model", default="rife-v4.6", metavar='NN', help=f"RIFE NN model, passed directly to {rife_default}")
+parser.add_argument("-m", "--rife-model", default="rife-v4.6", metavar='NN', help=f"RIFE NN model")
 parser.add_argument("-a", "--abr", default="112k", type=str, metavar="BITRATE", help="Output bitrate for stereo audio streams, -1 for defaults")
 parser.add_argument("-A", "--sabr", default="160k", type=str, metavar="BITRATE", help="Output bitrate for surround audio streams, -1 for defaults")
 #parser.add_argument("--args-video", type=str, default="", help="Custom arguments to the output encoding command; follows shell rules and leading - should be quoted")
 parser.add_argument("-Q", "--video-quality", default=-1, type=str, metavar="BITRATE", help="Reduction factor determining video quality or -1: auto-select based on frame size")
 parser.add_argument("-d", "--debug", action=argparse.BooleanOptionalAction, default=False, help=f"Display additional information for debugging")
 parser.add_argument("-l", "--launch-cmd", type=str, default="nice -n18", help=f"Launcher command which wraps the calls while modifying their system behavior, like reducing process priority")
+# XXX: how to handle multiple generated images in the API?
+#parser.add_argument("-N", "--fps-factor", type=int, default=fac, help=f"Factor to FPS in the result video")
+parser.add_argument("--gpuid", type=int, default=0, help=f"GPU id to use, -1 for CPU")
 args = parser.parse_args()
 
 oname_stem, oname_ext = os.path.splitext(os.path.basename(args.input))
@@ -63,12 +70,10 @@ if not args.staging_dir:
 #    args.encoding_args = shlex.split(args.encoding_args)
 
 args.staging_dir = os.path.normpath(args.staging_dir)
+#fac = args.fps_factor
 
 if args.launch_cmd:
     launcher = shlex.split(args.launch_cmd)
-
-os.makedirs(args.staging_dir, exist_ok=True)
-#os.makedirs(args.temp_dir, exist_ok=True)
 
 
 def dbg_log(msg):
@@ -111,29 +116,40 @@ width = height = 1
 
 layout_workaround = False
 
-for l in probed['streams']:
+stream_infos = probed.get('streams', None)
+if not stream_infos:
+    exit(f"ERROR: Failed to extract stream information from {args.input}")
+
+
+os.makedirs(args.staging_dir, exist_ok=True)
+#os.makedirs(args.temp_dir, exist_ok=True)
+
+
+for l in stream_infos:
     ct = l.get('codec_type', '')
     if ct == 'audio':
         has_audio = True
         if not audio_map_and_enc:
             audio_map_and_enc = ["-c:a", "libopus", "-map", "1:a"]
         a_index = int(l['index']) - 1  # after video stream
-        if l.get("channels", 2) < 3 and args.abr != "-1":
-            audio_map_and_enc += [f"-b:a:{a_index}", args.abr]
         if l.get("channels", 2) > 2 and args.sabr != "-1":
             audio_map_and_enc += [f"-b:a:{a_index}", args.sabr]
             layout_workaround |= "side" in l.get("channel_layout", "")
+        if l.get("channels", 2) < 3 and args.abr != "-1":
+            if layout_workaround:  # nay, this will upmix to 6 channels, use the higher bitrate
+                audio_map_and_enc += [f"-b:a:{a_index}", args.sabr]
+            else:
+                audio_map_and_enc += [f"-b:a:{a_index}", args.abr]
     if ct == 'video':
         if "r_frame_rate" in l:
             fps_orig = l["r_frame_rate"]
-            if isinstance(fps_orig, str):
-                if "/" in fps_orig:
-                    num, den = fps_orig.strip().split("/")
-                    fps_orig = float(num) / float(den)
-                    fps_high = f"{float(num)*fac} / {float(den)}"
-                else:
-                    fps_orig = float(fps_orig)
-                    fps_high = fps_orig * fac
+            if isinstance(fps_orig, str) and "/" in fps_orig:
+                num, den = fps_orig.strip().split("/")
+                fps_orig = float(num) / float(den)
+                fps_high = f"{float(num)*fac} / {float(den)}"
+            else:
+                fps_orig = float(fps_orig)
+                fps_high = fps_orig * fac
         if "height" in l:
             height = int(l["height"])
             if args.video_quality == -1:
@@ -143,9 +159,9 @@ for l in probed['streams']:
         if "width" in l:
             width = int(l["width"])
 
-# size of the frame in yuv_420p representation
-assert 0 == (width * height * 3) % 2
-frame_size = int(width * height * 3 / 2)
+# size of the frame in RGB representation
+#assert 0 == (width * height * 3) % 2
+frame_size = width * height * 3
 
 if layout_workaround:
     print("Applying workaround for Opus with alternative AC-3 channel layout (side), by upmixing to regular 5.1 layout")
@@ -161,13 +177,14 @@ if args.end:
     irange += ["-to", str(datetime.timedelta(seconds=float(args.end)))]
 ex_cmd += irange
 
-dec_cmd = [*ex_cmd, "-f", "image2pipe", "-pix_fmt", "yuv420p", "-vcodec", "rawvideo", "-",]
+dec_cmd = [*ex_cmd, "-f", "image2pipe", "-pix_fmt", "rgb24", "-vcodec", "rawvideo", "-",]
 dbg_log(dec_cmd)
 
 enc_cmd = [*launcher, *ffmpeg,
+#           "-loglevel", "info",
            "-framerate", str(fps_high),
            "-f", "rawvideo",
-           "-pixel_format", "yuv420p",
+           "-pixel_format", "rgb24",
            "-s", f"{width}x{height}",
            "-i", "-",
            *irange,
@@ -175,7 +192,7 @@ enc_cmd = [*launcher, *ffmpeg,
            "-map_chapters", "1",
            "-map_metadata", "1",
            "-map", "0:v",
-           "-map", "1:s",
+           "-map", "1:s?",
            *audio_map_and_enc,
            #               *args.encoding_args,
            "-c:v", "libx264",
@@ -209,6 +226,7 @@ def encoder(cmd):
             p.wait()
             assert 0 == p.poll()
             break
+        #print(len(xx))
         p.stdin.write(xx)
 
 
@@ -218,12 +236,24 @@ t2 = threading.Thread(target=encoder, args=[enc_cmd])
 t1.start()
 t2.start()
 
+rife = Rife(model=args.rife_model, scale=fac, gpuid=args.gpuid, num_threads=args.thread_opt)
+img_prev = None
+
 while True:
-    fd = q_from.get()
-    if fd is not None:
-        ### XXX: magic happens here
-        q_to.put(fd)
+    frame_bytes = q_from.get()
+    if frame_bytes is not None and len(frame_bytes) > 0:
+        img = PIL.Image.frombytes("RGB", (width, height), frame_bytes)
+        if img_prev is None:
+            img_prev = img
+            continue
+        gen_img = rife.process(img_prev, img)
+        q_to.put(img_prev.tobytes())
+        q_to.put(gen_img.tobytes())
+        print('.', end='', flush=True)
+        img_prev = img
     else:
+        if img_prev is not None:
+            q_to.put(img_prev.tobytes())
         q_to.put(None)
         break
 
