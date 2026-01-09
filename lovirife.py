@@ -54,6 +54,7 @@ parser.add_argument("-a", "--abr", default="112k", type=str, metavar="BITRATE", 
 parser.add_argument("-A", "--sabr", default="160k", type=str, metavar="BITRATE", help="Output bitrate for surround audio streams, -1 for defaults")
 #parser.add_argument("--args-video", type=str, default="", help="Custom arguments to the output encoding command; follows shell rules and leading - should be quoted")
 parser.add_argument("-Q", "--video-quality", default=-1, type=str, metavar="BITRATE", help="Reduction factor determining video quality or -1: auto-select based on frame size")
+parser.add_argument("--ocodec", default="libx264", type=str, help="Output video codec implementation, see ffmpeg manual")
 parser.add_argument("-d", "--debug", action=argparse.BooleanOptionalAction, default=False, help=f"Display additional information for debugging")
 parser.add_argument("-l", "--launch-cmd", type=str, default="nice -n18", help=f"Launcher command which wraps the calls while modifying their system behavior, like reducing process priority")
 # XXX: how to handle multiple generated images in the API?
@@ -61,11 +62,18 @@ parser.add_argument("-l", "--launch-cmd", type=str, default="nice -n18", help=f"
 parser.add_argument("--gpuid", type=int, default=0, help=f"GPU id to use, -1 for CPU")
 args = parser.parse_args()
 
-oname_stem, oname_ext = os.path.splitext(os.path.basename(args.input))
-if not args.output:
-    args.output = opj(os.path.dirname(args.input), f"{oname_stem}.INTERPOLATED{oname_ext}")
+iname_stem, iname_ext = os.path.splitext(os.path.basename(args.input))
+
 if not args.staging_dir:
-    args.staging_dir = opj(os.path.dirname(args.input), f"{oname_stem}.chunks")
+    if args.output:
+        oname_stem, _ = os.path.splitext(args.output)
+        args.staging_dir = oname_stem + ".staging"
+    else:
+        args.staging_dir = opj(os.path.dirname(args.input), f"{iname_stem}.staging")
+
+if not args.output:
+    args.output = opj(os.path.dirname(args.input), f"{iname_stem}.INTERPOLATED{iname_ext}")
+
 #if args.encoding_args:
 #    args.encoding_args = shlex.split(args.encoding_args)
 
@@ -97,6 +105,8 @@ def in_sdir(x:str):
 #def read_ichunk_list():
 #    return map(lambda y: y.rstrip(), open(ichunk_list_path).readlines())
 
+os.makedirs(args.staging_dir, exist_ok=True)
+#os.makedirs(args.temp_dir, exist_ok=True)
 
 ochunk_list_path = in_sdir("list.txt")
 ichunk_list_path = in_sdir("ichunk_list.txt")
@@ -117,12 +127,9 @@ width = height = 1
 layout_workaround = False
 
 stream_infos = probed.get('streams', None)
-if not stream_infos:
+input_infos = probed.get('format', None)
+if not stream_infos or not input_infos:
     exit(f"ERROR: Failed to extract stream information from {args.input}")
-
-
-os.makedirs(args.staging_dir, exist_ok=True)
-#os.makedirs(args.temp_dir, exist_ok=True)
 
 
 for l in stream_infos:
@@ -177,12 +184,16 @@ if args.end:
     irange += ["-to", str(datetime.timedelta(seconds=float(args.end)))]
 ex_cmd += irange
 
+duration = float(args.end if args.end else input_infos.get("duration", 1)) - float(args.begin if args.begin else 0)
+duration = str(datetime.timedelta(seconds=duration))
+
 dec_cmd = [*ex_cmd, "-f", "image2pipe", "-pix_fmt", "rgb24", "-vcodec", "rawvideo", "-",]
 dbg_log(dec_cmd)
 
 enc_cmd = [*launcher, *ffmpeg,
 #           "-loglevel", "info",
            "-framerate", str(fps_high),
+           "-t", duration,
            "-f", "rawvideo",
            "-pixel_format", "rgb24",
            "-s", f"{width}x{height}",
@@ -195,7 +206,7 @@ enc_cmd = [*launcher, *ffmpeg,
            "-map", "1:s?",
            *audio_map_and_enc,
            #               *args.encoding_args,
-           "-c:v", "libx264",
+           "-c:v", args.ocodec,
            "-c:s", "copy",
            "-pix_fmt", "yuv420p",
            "-crf", f"{red_fac}",
@@ -209,12 +220,16 @@ q_to = queue.Queue()
 def decoder(cmd):
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
     while True:
-        frame = p.stdout.read(frame_size)
+        frame = bytearray()
+        while True:
+            more = p.stdout.read(frame_size - len(frame))
+            if not more:
+                q_from.put(None)  # exit hint
+                return
+            frame.extend(more)
+            if len(frame) >= frame_size:
+                break
         q_from.put(frame)
-        if p.poll() is not None:
-            assert 0 == p.poll()
-            q_from.put(None)  # exit hint
-            break
 
 
 def encoder(cmd):
@@ -226,8 +241,12 @@ def encoder(cmd):
             p.wait()
             assert 0 == p.poll()
             break
-        #print(len(xx))
-        p.stdin.write(xx)
+        # XXX: maybe useless if that is a blocking write
+        while xx:
+            written = p.stdin.write(xx)
+            xx = xx[written:]
+        #if p.poll() is not None:
+        #    assert 0 == p.poll()
 
 
 t1 = threading.Thread(target=decoder, args=[dec_cmd])
