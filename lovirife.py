@@ -60,6 +60,8 @@ parser.add_argument("-l", "--launch-cmd", type=str, default="nice -n18", help=f"
 # XXX: how to handle multiple generated images in the API?
 #parser.add_argument("-N", "--fps-factor", type=int, default=fac, help=f"Factor to FPS in the result video")
 parser.add_argument("--gpuid", type=int, default=0, help=f"GPU id to use, -1 for CPU")
+parser.add_argument("--map-subs", action=argparse.BooleanOptionalAction, default=True, help=f"Include subtitles from original input")
+parser.add_argument("--map-meta", action=argparse.BooleanOptionalAction, default=True, help=f"Include chapter navigation information and other metadata from original input")
 args = parser.parse_args()
 
 iname_stem, iname_ext = os.path.splitext(os.path.basename(args.input))
@@ -98,7 +100,7 @@ def dbg_run(cmd):
     subprocess.run(cmd, check=True)
 
 
-def in_sdir(x:str):
+def in_sdir(x: str):
     return opj(args.staging_dir, x.rstrip())
 
 
@@ -187,8 +189,11 @@ ex_cmd += irange
 duration = float(args.end if args.end else input_infos.get("duration", 1)) - float(args.begin if args.begin else 0)
 duration = str(datetime.timedelta(seconds=duration))
 
-dec_cmd = [*ex_cmd, "-f", "image2pipe", "-pix_fmt", "rgb24", "-vcodec", "rawvideo", "-",]
+dec_cmd = [*ex_cmd, "-f", "image2pipe", "-pix_fmt", "rgb24", "-vcodec", "rawvideo", "-"]
 dbg_log(dec_cmd)
+
+map_meta = ["-map_chapters", "1", "-map_metadata", "1"] if args.map_meta else []
+map_subs = ["-map", "1:s?", "-c:s", "copy"] if args.map_subs else []
 
 enc_cmd = [*launcher, *ffmpeg,
 #           "-loglevel", "info",
@@ -200,16 +205,14 @@ enc_cmd = [*launcher, *ffmpeg,
            "-i", "-",
            *irange,
            "-i", args.input,
-           "-map_chapters", "1",
-           "-map_metadata", "1",
            "-map", "0:v",
-           "-map", "1:s?",
            *audio_map_and_enc,
            #               *args.encoding_args,
            "-c:v", args.ocodec,
-           "-c:s", "copy",
+           *map_subs,
+           *map_meta,
            "-pix_fmt", "yuv420p",
-           "-crf", f"{red_fac}",
+           "-crf", f"{int(red_fac)}",
            args.output]
 dbg_log(enc_cmd)
 
@@ -219,6 +222,7 @@ q_to = queue.Queue()
 
 def decoder(cmd):
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    # FIXME, not working as documented, no file is created env={"FFREPORT": f"file={args.staging_dir}/ffmpeg_decoder.log:level=info"})
     while True:
         frame = bytearray()
         while True:
@@ -234,6 +238,7 @@ def decoder(cmd):
 
 def encoder(cmd):
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    # FIXME, not working as documented, no file is created                      env={"FFREPORT": f"file={args.staging_dir}/ffmpeg_encoder.log:level=info"})
     while True:
         xx = q_to.get()
         if xx is None:
