@@ -3,7 +3,7 @@
 # Little wrapper for ffmpeg and rife-ncnn-vulkan utility for high-fps
 # interpolation of larger videos.
 #
-# Copyright (c) 2025, Eduard Bloch
+# Copyright (c) 2025-2026, Eduard Bloch
 # License: MIT
 #
 
