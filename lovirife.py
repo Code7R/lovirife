@@ -19,6 +19,8 @@ import shutil
 from os.path import exists as ope
 from os.path import join as opj
 
+#import tracemalloc
+
 import PIL.Image
 from rife_ncnn_vulkan_python import Rife
 
@@ -26,6 +28,8 @@ ffmpeg = ["ffmpeg", "-y", "-loglevel", "warning"]
 fac = 2
 red_fac = 20
 launcher = []
+
+#tracemalloc.start()
 
 #cpu_cores = int(min(8, os.process_cpu_count())) # rife is SIGABRTing sometimes if we overrun it
 #gpu_cores = int(min(4, cpu_cores/4))
@@ -58,7 +62,7 @@ parser.add_argument("--ocodec", default="libx264", type=str, help="Output video 
 parser.add_argument("-d", "--debug", action=argparse.BooleanOptionalAction, default=False, help=f"Display additional information for debugging")
 parser.add_argument("-l", "--launch-cmd", type=str, default="nice -n18", help=f"Launcher command which wraps the calls while modifying their system behavior, like reducing process priority")
 # XXX: how to handle multiple generated images in the API?
-#parser.add_argument("-N", "--fps-factor", type=int, default=fac, help=f"Factor to FPS in the result video")
+parser.add_argument("-N", "--fps-factor", type=int, default=fac, help=f"Factor to FPS in the result video")
 parser.add_argument("--gpuid", type=int, default=0, help=f"GPU id to use, -1 for CPU")
 parser.add_argument("--map-subs", action=argparse.BooleanOptionalAction, default=True, help=f"Include subtitles from original input")
 parser.add_argument("--map-meta", action=argparse.BooleanOptionalAction, default=True, help=f"Include chapter navigation information and other metadata from original input")
@@ -80,7 +84,10 @@ if not args.output:
 #    args.encoding_args = shlex.split(args.encoding_args)
 
 args.staging_dir = os.path.normpath(args.staging_dir)
-#fac = args.fps_factor
+fac = args.fps_factor
+
+if fac < 1 or fac > 2:
+    exit("ERROR: only factor 1 or 2 supported for now")
 
 if args.launch_cmd:
     launcher = shlex.split(args.launch_cmd)
@@ -216,8 +223,8 @@ enc_cmd = [*launcher, *ffmpeg,
            args.output]
 dbg_log(enc_cmd)
 
-q_from = queue.Queue()
-q_to = queue.Queue()
+q_from = queue.Queue(100)
+q_to = queue.Queue(200)
 
 
 def decoder(cmd):
@@ -250,8 +257,10 @@ def encoder(cmd):
         while xx:
             written = p.stdin.write(xx)
             xx = xx[written:]
-        #if p.poll() is not None:
-        #    assert 0 == p.poll()
+        del xx
+        # abort soon if the encode processor has terminated anyway
+        if p.poll() is not None:
+            exit(p.poll())
 
 
 t1 = threading.Thread(target=decoder, args=[dec_cmd])
@@ -263,18 +272,32 @@ t2.start()
 rife = Rife(model=args.rife_model, scale=fac, gpuid=args.gpuid, num_threads=args.thread_opt)
 img_prev = None
 
+fid = 0
+
 while True:
     frame_bytes = q_from.get()
+    fid += 1
     if frame_bytes is not None and len(frame_bytes) > 0:
         img = PIL.Image.frombytes("RGB", (width, height), frame_bytes)
-        if img_prev is None:
+        if fac > 1:
+            if img_prev is None:
+                img_prev = img
+                continue
+            gen_img = rife.process(img_prev, img)
+            q_to.put(img_prev.tobytes())
+            q_to.put(gen_img.tobytes())
+            del img_prev
+            del gen_img
             img_prev = img
-            continue
-        gen_img = rife.process(img_prev, img)
-        q_to.put(img_prev.tobytes())
-        q_to.put(gen_img.tobytes())
+        else:
+            q_to.put(img.tobytes())
+
         print('.', end='', flush=True)
-        img_prev = img
+
+        #if 0 == (fid % 50):
+            #snapshot = tracemalloc.take_snapshot()
+            #print(snapshot.statistics('lineno'))
+            #exit(1)
     else:
         if img_prev is not None:
             q_to.put(img_prev.tobytes())
