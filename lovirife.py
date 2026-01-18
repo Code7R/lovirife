@@ -21,7 +21,7 @@ from os.path import join as opj
 
 #import tracemalloc
 
-import PIL.Image
+from PIL import Image, ImageDraw, ImageFont
 from rife_ncnn_vulkan_python import Rife
 
 ffmpeg = ["ffmpeg", "-y", "-loglevel", "warning"]
@@ -63,6 +63,9 @@ parser.add_argument("-d", "--debug", action=argparse.BooleanOptionalAction, defa
 parser.add_argument("-l", "--launch-cmd", type=str, default="nice -n18", help=f"Launcher command which wraps the calls while modifying their system behavior, like reducing process priority")
 # XXX: how to handle multiple generated images in the API?
 parser.add_argument("-N", "--fps-factor", type=int, default=fac, help=f"Factor to FPS in the result video")
+parser.add_argument("--ibs", type=int, default=30, help=f"Input buffer size (queue length, number of frames)")
+parser.add_argument("--obs", type=int, default=50, help=f"Output buffer size (queue length, number of frames)")
+parser.add_argument("--control-picture", type=int, default=300, metavar="FRAMES", help=f"Render a test picture in the staging directory, with the intervals specified as frames, 0 to disable")
 parser.add_argument("--gpuid", type=int, default=0, help=f"GPU id to use, -1 for CPU")
 parser.add_argument("--map-subs", action=argparse.BooleanOptionalAction, default=True, help=f"Include subtitles from original input")
 parser.add_argument("--map-meta", action=argparse.BooleanOptionalAction, default=True, help=f"Include chapter navigation information and other metadata from original input")
@@ -133,13 +136,13 @@ fps_orig = fps_high = 0.0
 audio_map_and_enc = []
 width = height = 1
 
-layout_workaround = False
 
 stream_infos = probed.get('streams', None)
 input_infos = probed.get('format', None)
 if not stream_infos or not input_infos:
     exit(f"ERROR: Failed to extract stream information from {args.input}")
 
+a_index=0
 
 for l in stream_infos:
     ct = l.get('codec_type', '')
@@ -147,15 +150,15 @@ for l in stream_infos:
         has_audio = True
         if not audio_map_and_enc:
             audio_map_and_enc = ["-c:a", "libopus", "-map", "1:a"]
-        a_index = int(l['index']) - 1  # after video stream
         if l.get("channels", 2) > 2 and args.sabr != "-1":
             audio_map_and_enc += [f"-b:a:{a_index}", args.sabr]
-            layout_workaround |= "side" in l.get("channel_layout", "")
+            cl = l.get("channel_layout", "")
+            if "side" in cl:
+                print(f"Set ordinary 5.1 layout as workround for Opus because unsupported layout found ({cl}) in audio stream {a_index}")
+                audio_map_and_enc += [f"-ac:a:{a_index}", "6"]
         if l.get("channels", 2) < 3 and args.abr != "-1":
-            if layout_workaround:  # nay, this will upmix to 6 channels, use the higher bitrate
-                audio_map_and_enc += [f"-b:a:{a_index}", args.sabr]
-            else:
-                audio_map_and_enc += [f"-b:a:{a_index}", args.abr]
+            audio_map_and_enc += [f"-b:a:{a_index}", args.abr]
+        a_index += 1
     if ct == 'video':
         if "r_frame_rate" in l:
             fps_orig = l["r_frame_rate"]
@@ -179,9 +182,8 @@ for l in stream_infos:
 #assert 0 == (width * height * 3) % 2
 frame_size = width * height * 3
 
-if layout_workaround:
-    print("Applying workaround for Opus with alternative AC-3 channel layout (side), by upmixing to regular 5.1 layout")
-    audio_map_and_enc += ["-ac", "6"]
+#    print("Applying workaround for Opus with alternative AC-3 channel layout (side), by upmixing to regular 5.1 layout")
+#    audio_map_and_enc += ["-ac", "6"]
 
 assert fps_high, "Unable to calculate interpolated FPS value"
 # base command to convert input data
@@ -223,8 +225,8 @@ enc_cmd = [*launcher, *ffmpeg,
            args.output]
 dbg_log(enc_cmd)
 
-q_from = queue.Queue(100)
-q_to = queue.Queue(200)
+q_from = queue.Queue(args.ibs)
+q_to = queue.Queue(args.obs)
 
 
 def decoder(cmd):
@@ -269,16 +271,37 @@ t2 = threading.Thread(target=encoder, args=[enc_cmd])
 t1.start()
 t2.start()
 
-rife = Rife(model=args.rife_model, scale=fac, gpuid=args.gpuid, num_threads=args.thread_opt)
-img_prev = None
+cp_font = None
 
-fid = 0
+def render_cp(img, frame_id: int):
+    global cp_font, cp_path
+    fs=int(img.height/21)
+    if not cp_font:
+        cp_font = ImageFont.load_default(size=fs)
+        if cp_font.getlength("888:88:88.020000") >= (img.width + fs):
+            # ick, overflow possible?
+            return
+        cp_path = opj(args.staging_dir, "cp.jpg")
+    draw = ImageDraw.Draw(img)
+    draw.text((fs, fs), str(datetime.timedelta(seconds=(frame_id/fps_orig))), fill="yellow", font=cp_font)
+    img.save(cp_path)
+
+if fac > 1:
+    rife = Rife(model=args.rife_model, scale=fac, gpuid=args.gpuid, num_threads=args.thread_opt)
+
+img_prev = None
+fid = -1
 
 while True:
-    frame_bytes = q_from.get()
     fid += 1
+    print('.', end='', flush=True)
+    frame_bytes = q_from.get()
+
     if frame_bytes is not None and len(frame_bytes) > 0:
-        img = PIL.Image.frombytes("RGB", (width, height), frame_bytes)
+        img = Image.frombytes("RGB", (width, height), frame_bytes)
+        if args.control_picture and 1 == (fid % args.control_picture):
+            render_cp(img.copy(), fid)
+
         if fac > 1:
             if img_prev is None:
                 img_prev = img
@@ -286,13 +309,13 @@ while True:
             gen_img = rife.process(img_prev, img)
             q_to.put(img_prev.tobytes())
             q_to.put(gen_img.tobytes())
+            # release memory sooner
             del img_prev
             del gen_img
             img_prev = img
         else:
             q_to.put(img.tobytes())
-
-        print('.', end='', flush=True)
+            del img
 
         #if 0 == (fid % 50):
             #snapshot = tracemalloc.take_snapshot()
