@@ -15,8 +15,6 @@ import shlex
 import subprocess
 import json
 import threading
-import shutil
-from os.path import exists as ope
 from os.path import join as opj
 
 #import tracemalloc
@@ -31,17 +29,6 @@ launcher = []
 
 #tracemalloc.start()
 
-#cpu_cores = int(min(8, os.process_cpu_count())) # rife is SIGABRTing sometimes if we overrun it
-#gpu_cores = int(min(4, cpu_cores/4))
-#j_default = f"{cpu_cores}:{gpu_cores}:{cpu_cores}"
-#j_default = "4:4:8"
-j_default = 4
-
-#t_default = os.getenv("TMPDIR")
-#if not t_default:
-#    t_default = "/tmp"
-#t_default = opj(t_default, ".lvr." + os.getrandom(4).hex())
-
 parser = argparse.ArgumentParser(description=f'Slicing video frame interpolation with FFmpeg and RIFE encoding library.', formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 parser.add_argument("-i", "--input", type=str, help=f"Input file", metavar="PATH", required=True)
 parser.add_argument("-o", "--output", type=str, metavar="PATH", help=f"Output file; if none: auto-select somewhere alongside of input with a modified filename")
@@ -49,7 +36,7 @@ parser.add_argument("-t", "--temp-dir", type=str, metavar="PATH", help=argparse.
 parser.add_argument("-T", "--staging-dir", type=str, metavar="PATH", help=f"Location to store temporary files")
 #parser.add_argument("--keep-staging", action=argparse.BooleanOptionalAction, default=False, help=f"Choose to not erase intermediate compressed chunks")
 parser.add_argument("-r", "--resume", action=argparse.BooleanOptionalAction, default=False, help=f"Skip some expensive tool calls if the output file already exists. DANGEROUS! Changed parameters might be overlooked!")
-parser.add_argument("-j", "--thread-opt", default=j_default, help=f"Thread count hint for interpolation")
+parser.add_argument("-j", "--thread-opt", default=4, help=f"Thread count hint for interpolation")
 parser.add_argument("-S", "--slice-len", type=int, default=60, metavar='SECS', help=f"Slice length in seconds")
 parser.add_argument("-b", "--begin", type=int, default=0, metavar='STARTSEC', help=f"Position where to begin the processing")
 parser.add_argument("-e", "--end", type=int, default=0, metavar='ENDSEC', help=f"Position to stop processing")
@@ -73,18 +60,12 @@ args = parser.parse_args()
 
 iname_stem, iname_ext = os.path.splitext(os.path.basename(args.input))
 
-if not args.staging_dir:
-    if args.output:
-        oname_stem, _ = os.path.splitext(args.output)
-        args.staging_dir = oname_stem + ".staging"
-    else:
-        args.staging_dir = opj(os.path.dirname(args.input), f"{iname_stem}.staging")
-
 if not args.output:
     args.output = opj(os.path.dirname(args.input), f"{iname_stem}.INTERPOLATED{iname_ext}")
 
-#if args.encoding_args:
-#    args.encoding_args = shlex.split(args.encoding_args)
+if not args.staging_dir:
+    oname_stem, _ = os.path.splitext(args.output)
+    args.staging_dir = oname_stem + ".staging"
 
 args.staging_dir = os.path.normpath(args.staging_dir)
 fac = args.fps_factor
@@ -114,11 +95,7 @@ def in_sdir(x: str):
     return opj(args.staging_dir, x.rstrip())
 
 
-#def read_ichunk_list():
-#    return map(lambda y: y.rstrip(), open(ichunk_list_path).readlines())
-
 os.makedirs(args.staging_dir, exist_ok=True)
-#os.makedirs(args.temp_dir, exist_ok=True)
 
 ochunk_list_path = in_sdir("list.txt")
 ichunk_list_path = in_sdir("ichunk_list.txt")
@@ -135,7 +112,6 @@ print("Inspecting input streams...")
 fps_orig = fps_high = 0.0
 audio_map_and_enc = []
 width = height = 1
-
 
 stream_infos = probed.get('streams', None)
 input_infos = probed.get('format', None)
@@ -179,11 +155,7 @@ for l in stream_infos:
             width = int(l["width"])
 
 # size of the frame in RGB representation
-#assert 0 == (width * height * 3) % 2
 frame_size = width * height * 3
-
-#    print("Applying workaround for Opus with alternative AC-3 channel layout (side), by upmixing to regular 5.1 layout")
-#    audio_map_and_enc += ["-ac", "6"]
 
 assert fps_high, "Unable to calculate interpolated FPS value"
 # base command to convert input data
