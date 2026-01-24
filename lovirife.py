@@ -44,8 +44,9 @@ parser.add_argument("-m", "--rife-model", default="rife-v4.6", metavar='NN', hel
 parser.add_argument("-a", "--abr", default="112k", type=str, metavar="BITRATE", help="Output bitrate for stereo audio streams, -1 for defaults")
 parser.add_argument("-A", "--sabr", default="160k", type=str, metavar="BITRATE", help="Output bitrate for surround audio streams, -1 for defaults")
 #parser.add_argument("--args-video", type=str, default="", help="Custom arguments to the output encoding command; follows shell rules and leading - should be quoted")
-parser.add_argument("-Q", "--video-quality", default=-1, type=str, metavar="BITRATE", help="Reduction factor determining video quality or -1: auto-select based on frame size")
+parser.add_argument("-Q", "--video-quality", default=-1, type=str, metavar="BITRATE", help="Reduction factor determining video quality or -1 to auto-select based on frame size")
 parser.add_argument("--ocodec", default="libx264", type=str, help="Output video codec implementation, see ffmpeg manual")
+parser.add_argument("--acodec", default="libopus", type=str, help="Output audio codec implementation, see ffmpeg manual")
 parser.add_argument("-d", "--debug", action=argparse.BooleanOptionalAction, default=False, help=f"Display additional information for debugging")
 parser.add_argument("-l", "--launch-cmd", type=str, default="nice -n18", help=f"Launcher command which wraps the calls while modifying their system behavior, like reducing process priority")
 # XXX: how to handle multiple generated images in the API?
@@ -118,23 +119,22 @@ input_infos = probed.get('format', None)
 if not stream_infos or not input_infos:
     exit(f"ERROR: Failed to extract stream information from {args.input}")
 
-a_index=0
+a_index=-1
 
 for l in stream_infos:
     ct = l.get('codec_type', '')
     if ct == 'audio':
-        has_audio = True
-        if not audio_map_and_enc:
-            audio_map_and_enc = ["-c:a", "libopus", "-map", "1:a"]
-        if l.get("channels", 2) > 2 and args.sabr != "-1":
-            audio_map_and_enc += [f"-b:a:{a_index}", args.sabr]
-            cl = l.get("channel_layout", "")
-            if "side" in cl:
-                print(f"Set ordinary 5.1 layout as workround for Opus because unsupported layout found ({cl}) in audio stream {a_index}")
-                audio_map_and_enc += [f"-ac:a:{a_index}", "6"]
-        if l.get("channels", 2) < 3 and args.abr != "-1":
-            audio_map_and_enc += [f"-b:a:{a_index}", args.abr]
         a_index += 1
+        audio_map_and_enc += [f"-c:a:{a_index}", args.acodec, "-map", f"1:a:{a_index}"]
+        if args.acodec != "copy":
+            if l.get("channels", 2) > 2 and args.sabr != "-1":
+                audio_map_and_enc += [f"-b:a:{a_index}", args.sabr]
+                cl = l.get("channel_layout", "")
+                if "opus" in args.acodec and "side" in cl:
+                    print(f"Set ordinary 5.1 layout as workround for Opus because unsupported layout found ({cl}) in audio stream {a_index}")
+                    audio_map_and_enc += [f"-ac:a:{a_index}", "6"]
+            if l.get("channels", 2) < 3 and args.abr != "-1":
+                audio_map_and_enc += [f"-b:a:{a_index}", args.abr]
     if ct == 'video':
         if "r_frame_rate" in l:
             fps_orig = l["r_frame_rate"]
