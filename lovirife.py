@@ -131,6 +131,7 @@ for l in stream_infos:
     if args.map_subs and ct == "subtitle":
         has_subs = True
         cn = l.get('codec_name', '')
+        # FIXME: detect image-style subs explicitly and work around them below, otherwise video stream gets damaged
         if "pgs_sub" in cn or "dvd_sub" in cn:
             has_pic_subs = True
     if ct == 'audio':
@@ -180,7 +181,7 @@ ex_cmd += irange
 duration = float(args.end if args.end else input_infos.get("duration", 1)) - float(args.begin if args.begin else 0)
 duration = str(datetime.timedelta(seconds=duration))
 
-dec_cmd = [*ex_cmd, "-f", "image2pipe", "-pix_fmt", "rgb24", "-vcodec", "rawvideo", "-"]
+dec_cmd = [*ex_cmd, "-f", "image2pipe", "-pix_fmt", "rgb24", "-vcodec", "rawvideo", "-map", "0:v:0", "-an", "-sn", "-dn", "-"]
 dbg_log(dec_cmd)
 
 map_meta = ["-map_chapters", "1", "-map_metadata", "1"] if args.map_meta else []
@@ -189,16 +190,18 @@ map_subs = []
 subs_input_args = []
 
 if has_subs:
+    # FIXME: trying to work around apparent corruption of video stream when an image-based sub appears in encoding
     if not has_pic_subs:
         map_subs = ["-map", "1:s?", "-c:s", "copy"] if args.map_subs else []
     else:
+        # FIXME: this part is not working well; video stream is not damaged but the sub timing is not right
         #subs_input_args = ['-i', opj(args.staging_dir, 'subs.mkv')]
         #dbg_run([*launcher, *ffmpeg, "-i", args.input, '-map', '0:s', '-c:s', 'copy', subs_input_args[-1]])
         #map_subs = ["-map", "2:s", "-c:s", "copy"]
+        # FIXME: use mkvmerge instead (below) to get the subs embedded with correct timing
         print("\nWARNING: Image based subtitles found. They are ignored for now. Will create a second version with subs for review.\n", file=sys.stderr)
 
 enc_cmd = [*launcher, *ffmpeg,
-#           "-loglevel", "info",
            "-framerate", str(fps_high),
            "-t", duration,
            "-f", "rawvideo",
@@ -210,7 +213,6 @@ enc_cmd = [*launcher, *ffmpeg,
            *subs_input_args,
            "-map", "0:v",
            *audio_map_and_enc,
-           #               *args.encoding_args,
            "-c:v", args.ocodec,
            *map_subs,
            *map_meta,
@@ -225,7 +227,6 @@ q_to = queue.Queue(args.obs)
 
 def decoder(cmd):
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-    # FIXME, not working as documented, no file is created env={"FFREPORT": f"file={args.staging_dir}/ffmpeg_decoder.log:level=info"})
     while True:
         frame = bytearray()
         while True:
@@ -241,7 +242,6 @@ def decoder(cmd):
 
 def encoder(cmd):
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    # FIXME, not working as documented, no file is created                      env={"FFREPORT": f"file={args.staging_dir}/ffmpeg_encoder.log:level=info"})
     while True:
         xx = q_to.get()
         if xx is None:
@@ -258,10 +258,8 @@ def encoder(cmd):
         if p.poll() is not None:
             exit(p.poll())
 
-
 t1 = threading.Thread(target=decoder, args=[dec_cmd])
 t2 = threading.Thread(target=encoder, args=[enc_cmd])
-
 t1.start()
 t2.start()
 
@@ -277,8 +275,10 @@ def render_cp(img, frame_id: int):
             return
         cp_path = opj(args.staging_dir, "cp.jpg")
     draw = ImageDraw.Draw(img)
-    draw.text((fs, fs), str(datetime.timedelta(seconds=(frame_id/fps_orig))), fill="yellow", font=cp_font)
+    msg = str(datetime.timedelta(seconds=(frame_id / fps_orig)))
+    draw.text((fs, fs), msg, fill="yellow", font=cp_font)
     img.save(cp_path)
+    print(msg, flush=True)
 
 if fac > 1:
     rife = Rife(model=args.rife_model, scale=fac, gpuid=args.gpuid, num_threads=args.thread_opt)
