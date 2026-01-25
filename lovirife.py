@@ -14,6 +14,7 @@ import queue
 import shlex
 import subprocess
 import json
+import sys
 import threading
 from os.path import join as opj
 
@@ -64,8 +65,9 @@ iname_stem, iname_ext = os.path.splitext(os.path.basename(args.input))
 if not args.output:
     args.output = opj(os.path.dirname(args.input), f"{iname_stem}.INTERPOLATED{iname_ext}")
 
+oname_stem, oname_ext = os.path.splitext(args.output)
+
 if not args.staging_dir:
-    oname_stem, _ = os.path.splitext(args.output)
     args.staging_dir = oname_stem + ".staging"
 
 args.staging_dir = os.path.normpath(args.staging_dir)
@@ -104,6 +106,7 @@ ichunk_list_path = in_sdir("ichunk_list.txt")
 print(f"Encoding {args.input} to {args.output}; staging dir: {args.staging_dir}/, temp dir: {args.temp_dir}/")
 
 probeCmd = ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", "-print_format", "json", args.input]
+dbg_log(probeCmd)
 probeResult = subprocess.run(probeCmd, stdout=subprocess.PIPE, text=True)
 with open(opj(args.staging_dir, "ffprobe.json"), "wt") as fh:
     print(probeResult.stdout, file=fh)
@@ -120,9 +123,16 @@ if not stream_infos or not input_infos:
     exit(f"ERROR: Failed to extract stream information from {args.input}")
 
 a_index=-1
+has_subs = False
+has_pic_subs = False
 
 for l in stream_infos:
     ct = l.get('codec_type', '')
+    if args.map_subs and ct == "subtitle":
+        has_subs = True
+        cn = l.get('codec_name', '')
+        if "pgs_sub" in cn or "dvd_sub" in cn:
+            has_pic_subs = True
     if ct == 'audio':
         a_index += 1
         audio_map_and_enc += [f"-c:a:{a_index}", args.acodec, "-map", f"1:a:{a_index}"]
@@ -174,7 +184,18 @@ dec_cmd = [*ex_cmd, "-f", "image2pipe", "-pix_fmt", "rgb24", "-vcodec", "rawvide
 dbg_log(dec_cmd)
 
 map_meta = ["-map_chapters", "1", "-map_metadata", "1"] if args.map_meta else []
-map_subs = ["-map", "1:s?", "-c:s", "copy"] if args.map_subs else []
+
+map_subs = []
+subs_input_args = []
+
+if has_subs:
+    if not has_pic_subs:
+        map_subs = ["-map", "1:s?", "-c:s", "copy"] if args.map_subs else []
+    else:
+        #subs_input_args = ['-i', opj(args.staging_dir, 'subs.mkv')]
+        #dbg_run([*launcher, *ffmpeg, "-i", args.input, '-map', '0:s', '-c:s', 'copy', subs_input_args[-1]])
+        #map_subs = ["-map", "2:s", "-c:s", "copy"]
+        print("\nWARNING: Image based subtitles found. They are ignored for now. Will create a second version with subs for review.\n", file=sys.stderr)
 
 enc_cmd = [*launcher, *ffmpeg,
 #           "-loglevel", "info",
@@ -186,6 +207,7 @@ enc_cmd = [*launcher, *ffmpeg,
            "-i", "-",
            *irange,
            "-i", args.input,
+           *subs_input_args,
            "-map", "0:v",
            *audio_map_and_enc,
            #               *args.encoding_args,
@@ -266,7 +288,8 @@ fid = -1
 
 while True:
     fid += 1
-    print('.', end='', flush=True)
+    if not (fid << 16):
+        print('.', end='', flush=True)
     frame_bytes = q_from.get()
 
     if frame_bytes is not None and len(frame_bytes) > 0:
@@ -301,3 +324,8 @@ while True:
 
 t1.join()
 t2.join()
+
+if has_pic_subs:
+    output2 = oname_stem + ".subs_merged" + oname_ext
+    dbg_run([*launcher, "mkvmerge", "-o", output2, args.output, "--no-video", "--no-audio", args.input])
+    print(f"{output2} created with picture based subtitles, please review!")
