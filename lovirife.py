@@ -16,6 +16,7 @@ import subprocess
 import json
 import sys
 import threading
+import time
 from os.path import join as opj
 
 #import tracemalloc
@@ -29,6 +30,8 @@ red_fac = 20
 launcher = []
 
 #tracemalloc.start()
+
+t_start = time.time()
 
 parser = argparse.ArgumentParser(description=f'Slicing video frame interpolation with FFmpeg and RIFE encoding library.', formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 parser.add_argument("-i", "--input", type=str, help=f"Input file", metavar="PATH", required=True)
@@ -178,8 +181,8 @@ if args.end:
     irange += ["-to", str(datetime.timedelta(seconds=float(args.end)))]
 ex_cmd += irange
 
-duration = float(args.end if args.end else input_infos.get("duration", 1)) - float(args.begin if args.begin else 0)
-duration = str(datetime.timedelta(seconds=duration))
+f_duration = float(args.end if args.end else input_infos.get("duration", 1)) - float(args.begin if args.begin else 0)
+duration = str(datetime.timedelta(seconds=f_duration))
 
 dec_cmd = [*ex_cmd, "-f", "image2pipe", "-pix_fmt", "rgb24", "-vcodec", "rawvideo", "-map", "0:v:0", "-an", "-sn", "-dn", "-"]
 dbg_log(dec_cmd)
@@ -275,10 +278,16 @@ def render_cp(img, frame_id: int):
             return
         cp_path = opj(args.staging_dir, "cp.jpg")
     draw = ImageDraw.Draw(img)
-    msg = str(datetime.timedelta(seconds=(frame_id / fps_orig)))
+    t_position = (frame_id / fps_orig)
+    msg = str(datetime.timedelta(seconds=t_position))
     draw.text((fs, fs), msg, fill="yellow", font=cp_font)
     img.save(cp_path)
-    print(msg, flush=True)
+    t_remain = f_duration - t_position
+    s_remain = str(datetime.timedelta(seconds=t_remain))
+    rt_fac = t_position / (time.time() - t_start)
+    t_resttime = t_remain / rt_fac
+    s_resttime = str(datetime.timedelta(seconds=t_resttime))
+    print(msg + f" (remaining stream time: {s_remain}, speed: {rt_fac:0.2}x, ETA: {s_resttime})", flush=True)
 
 if fac > 1:
     rife = Rife(model=args.rife_model, scale=fac, gpuid=args.gpuid, num_threads=args.thread_opt)
