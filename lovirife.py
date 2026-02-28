@@ -26,7 +26,7 @@ from rife_ncnn_vulkan_python import Rife
 
 ffmpeg = ["ffmpeg", "-y", "-loglevel", "warning"]
 fac = 2
-red_fac = 20
+red_fac = -1
 launcher = []
 
 #tracemalloc.start()
@@ -164,9 +164,14 @@ for l in stream_infos:
             if args.video_quality == -1:
                 # not exactly real science, just give low-res videos at least a little quality boost by lowering RF, like choosing 15 for sub-720p
                 xmod = (height-480)/105
-                red_fac = 15 + max(min(xmod, 5), 0)
+                red_fac = 15 + int(max(min(xmod, 5), 0))
         if "width" in l:
             width = int(l["width"])
+
+if args.video_quality != -1:
+    red_fac = int(args.video_quality)
+elif red_fac == -1:
+    red_fac = 20
 
 # size of the frame in RGB representation
 frame_size = width * height * 3
