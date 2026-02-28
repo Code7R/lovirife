@@ -65,15 +65,11 @@ args = parser.parse_args()
 
 iname_stem, iname_ext = os.path.splitext(os.path.basename(args.input))
 
-if not args.output:
-    args.output = opj(os.path.dirname(args.input), f"{iname_stem}.INTERPOLATED{iname_ext}")
-
-oname_stem, oname_ext = os.path.splitext(args.output)
-
+# we need that early on
 if not args.staging_dir:
-    args.staging_dir = oname_stem + ".staging"
-
+    args.staging_dir = os.path.splitext(args.output if args.output else args.input)[0] + ".staging"
 args.staging_dir = os.path.normpath(args.staging_dir)
+
 fac = args.fps_factor
 
 if fac < 1 or fac > 2:
@@ -105,8 +101,6 @@ os.makedirs(args.staging_dir, exist_ok=True)
 
 ochunk_list_path = in_sdir("list.txt")
 ichunk_list_path = in_sdir("ichunk_list.txt")
-
-print(f"Encoding {args.input} to {args.output}; staging dir: {args.staging_dir}/, temp dir: {args.temp_dir}/")
 
 probeCmd = ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", "-print_format", "json", args.input]
 dbg_log(probeCmd)
@@ -192,22 +186,29 @@ duration = str(datetime.timedelta(seconds=f_duration))
 dec_cmd = [*ex_cmd, "-f", "image2pipe", "-pix_fmt", "rgb24", "-vcodec", "rawvideo", "-map", "0:v:0", "-an", "-sn", "-dn", "-"]
 dbg_log(dec_cmd)
 
-map_meta = ["-map_chapters", "1", "-map_metadata", "1"] if args.map_meta else []
+temp_name = ''
+
+if not args.output:
+    sfx = str(round(fps_orig * fac)) + "fps+" + str(args.acodec).removeprefix('lib')
+    args.output = opj(os.path.dirname(args.input), f"{iname_stem}.{sfx}{iname_ext}")
+
+args.output = os.path.abspath(args.output)
+oname_stem, oname_ext = os.path.splitext(args.output)
+
+temp_name = opj(args.staging_dir, f"{iname_stem}_TEMP{iname_ext}")
 
 map_subs = []
-subs_input_args = []
+map_meta = []
 
-if has_subs:
-    # FIXME: trying to work around apparent corruption of video stream when an image-based sub appears in encoding
-    if not has_pic_subs:
-        map_subs = ["-map", "1:s?", "-c:s", "copy"] if args.map_subs else []
-    else:
-        # FIXME: this part is not working well; video stream is not damaged but the sub timing is not right
-        #subs_input_args = ['-i', opj(args.staging_dir, 'subs.mkv')]
-        #dbg_run([*launcher, *ffmpeg, "-i", args.input, '-map', '0:s', '-c:s', 'copy', subs_input_args[-1]])
-        #map_subs = ["-map", "2:s", "-c:s", "copy"]
-        # FIXME: use mkvmerge instead (below) to get the subs embedded with correct timing
-        print("\nWARNING: Image based subtitles found. They are ignored for now. Will create a second version with subs for review.\n", file=sys.stderr)
+
+if has_pic_subs:
+    # will post-process anyway
+    print("\nNOTE: Image based subtitles found. Those and chapter data will be merged later.\n", file=sys.stderr)
+elif has_subs:
+    map_meta = ["-map_chapters", "1", "-map_metadata", "1"] if args.map_meta else []
+    map_subs = ["-map", "1:s?", "-c:s", "copy"] if args.map_subs else []
+
+print(f"Encoding {args.input} to {args.output}; staging dir: {args.staging_dir}/")
 
 enc_cmd = [*launcher, *ffmpeg,
            "-framerate", str(fps_high),
@@ -218,7 +219,6 @@ enc_cmd = [*launcher, *ffmpeg,
            "-i", "-",
            *irange,
            "-i", args.input,
-           *subs_input_args,
            "-map", "0:v",
            *audio_map_and_enc,
            "-c:v", args.ocodec,
@@ -226,12 +226,13 @@ enc_cmd = [*launcher, *ffmpeg,
            *map_meta,
            "-pix_fmt", "yuv420p",
            "-crf", f"{int(red_fac)}",
-           args.output]
+           # final output will be written to the target name in the later merge
+           temp_name if has_pic_subs else args.output]
+
 dbg_log(enc_cmd)
 
 q_from = queue.Queue(args.ibs)
 q_to = queue.Queue(args.obs)
-
 
 def decoder(cmd):
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
@@ -340,6 +341,5 @@ t1.join()
 t2.join()
 
 if has_pic_subs:
-    output2 = oname_stem + ".subs_merged" + oname_ext
-    dbg_run([*launcher, "mkvmerge", "-o", output2, args.output, "--no-video", "--no-audio", args.input])
-    print(f"{output2} created with picture based subtitles, please review!")
+    dbg_run([*launcher, "mkvmerge", "-o", args.output, temp_name, "--no-video", "--no-audio", args.input])
+    print(f"{args.output} created with picture based subtitles, please review! Intermediate version is kept in {temp_name}")
